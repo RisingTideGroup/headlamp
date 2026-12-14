@@ -39,6 +39,11 @@ export interface ConfigState {
   statelessClusters: {
     [clusterName: string]: Cluster;
   } | null;
+  /**
+   * Whether the browser-stored clusters could not be loaded at all. `statelessClusters` is
+   * then empty so the app can proceed, but projects may have namespaces in those clusters.
+   */
+  statelessClustersUnavailable?: boolean;
 
   /**
    * All Clusters is a map of cluster names to cluster objects.
@@ -53,6 +58,11 @@ export interface ConfigState {
    * When true, users can add and delete clusters dynamically.
    */
   isDynamicClusterEnabled: boolean;
+  /**
+   * Whether the backend can discover the namespaces a user may access when the
+   * user is not allowed to list namespaces.
+   */
+  namespaceDiscoveryEnabled: boolean;
   /**
    * Whether users are allowed to remove clusters from their kubeconfig.
    * When true, the UI will show options to delete kubeconfig-sourced clusters.
@@ -220,6 +230,7 @@ export const initialState: ConfigState = {
   statelessClusters: null,
   allClusters: null,
   isDynamicClusterEnabled: false,
+  namespaceDiscoveryEnabled: false,
   allowKubeconfigChanges: false,
   defaultPodDebugImage: '',
   defaultNodeShellImage: '',
@@ -253,6 +264,7 @@ const configSlice = createSlice({
         clusters: ConfigState['clusters'];
         clusterSources?: ClusterSourceView[];
         isDynamicClusterEnabled?: boolean;
+        namespaceDiscoveryEnabled?: boolean;
         allowKubeconfigChanges?: boolean;
         defaultPodDebugImage?: string;
         defaultNodeShellImage?: string;
@@ -277,6 +289,9 @@ const configSlice = createSlice({
       }
       if (action.payload.isDynamicClusterEnabled !== undefined) {
         state.isDynamicClusterEnabled = action.payload.isDynamicClusterEnabled;
+      }
+      if (action.payload.namespaceDiscoveryEnabled !== undefined) {
+        state.namespaceDiscoveryEnabled = action.payload.namespaceDiscoveryEnabled;
       }
       if (action.payload.allowKubeconfigChanges !== undefined) {
         state.allowKubeconfigChanges = action.payload.allowKubeconfigChanges;
@@ -306,6 +321,14 @@ const configSlice = createSlice({
       state.statelessClusters = action.payload.statelessClusters;
     },
     /**
+     * Records whether the browser-stored clusters could not be loaded at all.
+     * @param state - The current state.
+     * @param action - The payload action containing whether they are unavailable.
+     */
+    setStatelessClustersUnavailable(state, action: PayloadAction<boolean>) {
+      state.statelessClustersUnavailable = action.payload;
+    },
+    /**
      * Save the settings. To both the store, and localStorage.
      * @param state - The current state.
      * @param action - The payload action containing the settings.
@@ -320,6 +343,7 @@ const configSlice = createSlice({
   },
 });
 
-export const { setConfig, setAppSettings, setStatelessConfig } = configSlice.actions;
+export const { setConfig, setAppSettings, setStatelessConfig, setStatelessClustersUnavailable } =
+  configSlice.actions;
 
 export default configSlice.reducer;

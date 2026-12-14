@@ -14,6 +14,23 @@
  * limitations under the License.
  */
 
+import {
+  addToPath,
+  ArtifactHubHeadlampPkg,
+  defaultKubeConfigsDir,
+  defaultPluginsDir,
+  defaultUserPluginsDir,
+  getMatchingExtraFiles,
+  getPluginBinDirectories,
+  isExistingDirectory,
+  isPathWithinDirectory,
+  PluginManager,
+  setAppConfigDirName,
+  setExtraFileDownloadsEnabled,
+  setInstallationIntegrityEnabled,
+  setLocalhostDownloadsEnabledForTesting,
+  setPluginDataPath,
+} from '@headlamp-k8s/pluginctl/plugin-management';
 import { ChildProcessWithoutNullStreams, execFileSync, spawn } from 'child_process';
 import dotenv from 'dotenv';
 import {
@@ -61,17 +78,6 @@ import { runListPluginsCommand } from './list-plugins';
 import MCPClient from './mcp/MCPClient';
 import { AppMenu, menusToTemplate } from './menu';
 import { filterUserOwnedPids } from './ownedProcesses';
-import {
-  addToPath,
-  ArtifactHubHeadlampPkg,
-  defaultKubeConfigsDir,
-  defaultPluginsDir,
-  defaultUserPluginsDir,
-  getMatchingExtraFiles,
-  getPluginBinDirectories,
-  PluginManager,
-  setAppConfigDirName,
-} from './plugin-management';
 import { readProtocolScheme } from './protocol';
 import { createProtocolHandler } from './protocolHandler';
 import {
@@ -110,6 +116,12 @@ if (process.env.APPIMAGE) {
 }
 
 setAppConfigDirName(pluginConfigDirName(app.getName(), isDev));
+setPluginDataPath(app.getPath('userData'));
+setExtraFileDownloadsEnabled(true);
+if (process.env.NODE_ENV === 'test') {
+  setLocalhostDownloadsEnabledForTesting(true);
+}
+setInstallationIntegrityEnabled(true);
 
 // On Linux, force the GTK 3 backend. Electron 36+ defaults to GTK 4, which
 // conflicts with GTK 2/3 symbols pulled into the process by IM modules and
@@ -871,7 +883,7 @@ async function startServer(
     `--listen-addr=${INTERNAL_BACKEND_HOST}`,
     `--port=${actualPort}`,
     '--app-name',
-    app.getName(),
+    productMetadata?.backendAppName ?? app.getName(),
   ];
   if (!!args.kubeconfig) {
     serverArgs = serverArgs.concat(['--kubeconfig', args.kubeconfig]);
@@ -1796,6 +1808,8 @@ function startElectron() {
 
     mainWindow.webContents.on('dom-ready', () => {
       const defaultMenu = getDefaultAppMenu();
+      loadFullMenu = false;
+      setMenu(mainWindow, defaultMenu);
       const currentMenu = JSON.parse(JSON.stringify(defaultMenu));
       mainWindow?.webContents.send('currentMenu', currentMenu);
     });
@@ -1955,21 +1969,50 @@ function startElectron() {
         if (!isFromMainWindowFrame(event, mainWindow)) {
           return;
         }
-        let folderPath: string | null = null;
+
+        // The IPC payload comes from the renderer and isn't trusted.
+        if (!pluginInfo || typeof pluginInfo.folderName !== 'string') {
+          return;
+        }
+
+        let baseDir: string | null = null;
 
         if (pluginInfo.type === 'user') {
-          folderPath = path.join(defaultUserPluginsDir(), pluginInfo.folderName);
+          baseDir = defaultUserPluginsDir();
         } else if (pluginInfo.type === 'development') {
-          folderPath = path.join(defaultPluginsDir(), pluginInfo.folderName);
+          baseDir = defaultPluginsDir();
         } else if (pluginInfo.type === 'shipped') {
-          folderPath = path.join(process.resourcesPath, '.plugins', pluginInfo.folderName);
+          baseDir = path.join(process.resourcesPath, '.plugins');
         }
 
-        if (folderPath) {
-          shell.openPath(folderPath).catch((err: Error) => {
-            console.error('Failed to open plugin folder:', err);
-          });
+        if (!baseDir) {
+          return;
         }
+
+        const folderPath = path.join(baseDir, pluginInfo.folderName);
+
+        // pluginInfo.folderName comes from the renderer and isn't trusted, so
+        // make sure the resolved path still lives inside the expected plugin
+        // directory before revealing it. Without this, a folderName like
+        // "../../../../etc" resolves outside baseDir entirely, and the reveal
+        // would point a file manager window at an arbitrary location.
+        if (!isPathWithinDirectory(baseDir, folderPath)) {
+          console.error(`Refusing to open plugin folder outside of ${baseDir}: ${folderPath}`);
+          return;
+        }
+
+        // Staying inside the plugins directory is not enough: a folderName like
+        // "some-plugin/bin/tool.exe" resolves to a file in there, and revealing
+        // a file selects it inside its parent folder rather than opening the
+        // plugin's own. This channel reveals plugin folders, so refuse anything
+        // that is not an existing directory.
+        if (!isExistingDirectory(folderPath)) {
+          console.error(`Refusing to open plugin path that is not a directory: ${folderPath}`);
+          return;
+        }
+
+        // Reveal the plugin directory in the OS file manager without opening or launching it.
+        shell.showItemInFolder(folderPath);
       }
     );
 

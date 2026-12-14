@@ -135,7 +135,15 @@ const kindGroups = {
     'IngressClass',
     'NetworkPolicy',
   ]),
-  security: new Set(['ServiceAccount', 'Role', 'RoleBinding', 'ClusterRole', 'ClusterRoleBinding']),
+  security: new Set([
+    'ServiceAccount',
+    'Role',
+    'RoleBinding',
+    'ClusterRole',
+    'ClusterRoleBinding',
+    'CertificateSigningRequest',
+    'ClusterTrustBundle',
+  ]),
   configuration: new Set([
     'ConfigMap',
     'Secret',

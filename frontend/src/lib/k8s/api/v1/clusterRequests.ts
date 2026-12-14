@@ -22,10 +22,15 @@ import { isDebugVerbose } from '../../../../helpers/debugVerbose';
 import { getAppUrl } from '../../../../helpers/getAppUrl';
 import { getHeadlampAPIHeaders } from '../../../../helpers/getHeadlampAPIHeaders';
 import { isBackstage } from '../../../../helpers/isBackstage';
+import {
+  establishDynamicOwnerSession,
+  requiresDynamicOwnerSession,
+} from '../../../../stateless/dynamicOwnerSession';
 import { findKubeconfigByClusterName } from '../../../../stateless/findKubeconfigByClusterName';
 import { getUserIdFromLocalStorage } from '../../../../stateless/getUserIdFromLocalStorage';
 import { logout } from '../../../auth';
 import { getCluster } from '../../../cluster';
+import { notifyTokenRefreshed } from '../../../queryClient';
 import type { KubeObjectInterface } from '../../KubeObject';
 import type { ApiError } from '../v2/ApiError';
 import { CLUSTERS_PREFIX, DEFAULT_TIMEOUT, JSON_HEADERS } from './constants';
@@ -100,6 +105,65 @@ export async function request(
 }
 
 /**
+ * Whether a rejected request was aborted, read off the thrown value rather than an Error.
+ */
+function isAbortError(err: unknown): boolean {
+  return (
+    typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'AbortError'
+  );
+}
+
+function trackRawResponseBody(response: Response, disconnectCaller: () => void): Response {
+  if (!response.body) {
+    disconnectCaller();
+    return response;
+  }
+
+  const reader = response.body.getReader();
+  let disconnected = false;
+  const disconnect = () => {
+    if (disconnected) {
+      return;
+    }
+    disconnected = true;
+    disconnectCaller();
+  };
+  const body = new ReadableStream({
+    async pull(streamController) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          disconnect();
+          streamController.close();
+          return;
+        }
+        streamController.enqueue(value);
+      } catch (err) {
+        disconnect();
+        streamController.error(err);
+      }
+    },
+    async cancel(reason) {
+      disconnect();
+      await reader.cancel(reason);
+    },
+  });
+  const trackedResponse = new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+
+  Object.defineProperties(trackedResponse, {
+    redirected: { get: () => response.redirected },
+    type: { get: () => response.type },
+    url: { get: () => response.url },
+  });
+
+  return trackedResponse;
+}
+
+/**
  * Sends a request to the backend. If the cluster is required in the params parameter, it will
  * be used as a request to the respective Kubernetes server.
  *
@@ -142,38 +206,104 @@ export async function clusterRequest(
   const cluster = paramsCluster || '';
 
   let fullPath = path;
+  let statelessRequest = false;
   if (cluster) {
     const kubeconfig = await findKubeconfigByClusterName(cluster);
     if (kubeconfig !== null) {
       opts.headers['KUBECONFIG'] = kubeconfig;
       opts.headers['X-HEADLAMP-USER-ID'] = userID;
+      statelessRequest = true;
     }
 
     fullPath = combinePath(`/${CLUSTERS_PREFIX}/${cluster}`, path);
   }
 
   const controller = new AbortController();
-  const id = setTimeout(() => controller.abort(), timeout);
+  let timedOut = false;
+  const id = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeout);
+
+  // The caller's signal is chained onto the timeout's rather than replacing it, so both
+  // can cancel the request and the two remain distinguishable afterwards.
+  const callerSignal = otherParams.signal;
+  const abortFromCaller = () => controller.abort(callerSignal?.reason);
+  if (callerSignal?.aborted) {
+    abortFromCaller();
+  } else {
+    callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
+  }
+
+  const disconnectCaller = () => {
+    callerSignal?.removeEventListener('abort', abortFromCaller);
+  };
+  const finishRequest = (keepCallerConnected = false) => {
+    clearTimeout(id);
+    if (!keepCallerConnected) {
+      disconnectCaller();
+    }
+  };
 
   let url = combinePath(getAppUrl(), fullPath);
   url += asQuery(queryParams);
   const requestData = {
-    signal: controller.signal,
     credentials: 'include' as RequestCredentials,
     ...opts,
+    signal: controller.signal,
   };
   if (isBackstage()) {
     requestData.headers = addBackstageAuthHeaders(requestData.headers);
   }
-  let response: Response = new Response(undefined, { status: 502, statusText: 'Unreachable' });
+  let response: Response | undefined;
+  let caughtError: unknown;
+  let requestError: Error | undefined;
+
   try {
     response = await fetch(url, requestData);
-  } catch (err) {
-    if (err instanceof Error) {
-      if (err.name === 'AbortError') {
-        response = new Response(undefined, { status: 408, statusText: 'Request timed-out' });
-      }
+
+    // Shared deployments reject a stateless request before contacting its
+    // destination when no owner session exists, so one retry is safe.
+    if (
+      statelessRequest &&
+      requiresDynamicOwnerSession(response) &&
+      (await establishDynamicOwnerSession())
+    ) {
+      response = await fetch(url, requestData);
     }
+  } catch (err) {
+    caughtError = err;
+    requestError = err instanceof Error ? err : new Error(String(err));
+  }
+
+  // The request never reached the point of producing a response, so there is no body to
+  // read an error message from. Reject with what actually went wrong instead of standing
+  // in a placeholder Response, whose empty body would only fail to parse later on. The
+  // message reaches the UI, so the url stays in the log rather than in the message.
+  if (!response) {
+    finishRequest();
+
+    // A caller cancelling through its own signal asked for this, so it is reported as the
+    // abort it is rather than as a failure of the request.
+    if (!timedOut && callerSignal?.aborted && controller.signal.reason === callerSignal.reason) {
+      return Promise.reject(caughtError ?? callerSignal.reason);
+    }
+
+    const aborted = timedOut || isAbortError(caughtError);
+    const message = aborted
+      ? `Request timed-out after ${timeout}ms`
+      : `Network error: ${requestError?.message ?? 'unreachable'}`;
+
+    console.error(message, 'at url:', url, { err: requestError });
+
+    const error = new Error(message) as ApiError;
+    error.status = aborted ? 408 : 502;
+
+    return Promise.reject(error);
+  }
+
+  if (cluster && response.headers.get('X-Headlamp-Auth-Changed') === '1') {
+    notifyTokenRefreshed(cluster);
   }
 
   // The backend signals through this header that it wants a reload.
@@ -220,7 +350,7 @@ export async function clusterRequest(
         requestData
       );
     } finally {
-      clearTimeout(id);
+      finishRequest();
     }
 
     const error = new Error(message) as ApiError;
@@ -229,14 +359,37 @@ export async function clusterRequest(
   }
 
   if (!isJSON) {
-    clearTimeout(id);
-    return Promise.resolve(response);
+    finishRequest(true);
+    return Promise.resolve(
+      callerSignal ? trackRawResponseBody(response, disconnectCaller) : response
+    );
   }
 
   try {
     return await response.json();
+  } catch (err) {
+    if (!timedOut && callerSignal?.aborted && controller.signal.reason === callerSignal.reason) {
+      throw err;
+    }
+    if (timedOut && isAbortError(err)) {
+      const message = `Request timed-out after ${timeout}ms`;
+      console.error(message, 'at url:', url, { err });
+
+      const error = new Error(message) as ApiError;
+      error.status = 408;
+      throw error;
+    }
+    if (err instanceof TypeError) {
+      const message = `Network error while reading response: ${err.message}`;
+      console.error(message, 'at url:', url, { err });
+
+      const error = new Error(message) as ApiError;
+      error.status = 502;
+      throw error;
+    }
+    throw err;
   } finally {
-    clearTimeout(id);
+    finishRequest();
   }
 }
 
@@ -310,12 +463,51 @@ export function jsonPatch(
   return clusterRequest(url, opts);
 }
 
-export function put(
+type KnownProperties<T> = {
+  [P in keyof T as string extends P
+    ? never
+    : number extends P
+    ? never
+    : symbol extends P
+    ? never
+    : P]: T[P];
+};
+
+export type PutPayload<T extends KubeObjectInterface = KubeObjectInterface> = Omit<
+  KnownProperties<T>,
+  'kind' | 'metadata' | 'status'
+> & {
+  // Keep arbitrary Kubernetes fields compatible with interface-typed payloads.
+  [key: string]: any;
+  kind?: T['kind'];
+  metadata?: Partial<T['metadata']>;
+  status?: T['status'];
+};
+
+export function put<T extends KubeObjectInterface = KubeObjectInterface>(
   url: string,
-  json: Partial<KubeObjectInterface>,
+  json: PutPayload<NoInfer<T>>,
+  autoLogoutOnAuthError?: boolean,
+  requestOptions?: ClusterRequestParams & { isJSON?: true }
+): Promise<T>;
+export function put<T extends KubeObjectInterface = KubeObjectInterface>(
+  url: string,
+  json: PutPayload<NoInfer<T>>,
+  autoLogoutOnAuthError: boolean | undefined,
+  requestOptions: ClusterRequestParams & { isJSON: false }
+): Promise<Response>;
+export function put<T extends KubeObjectInterface = KubeObjectInterface>(
+  url: string,
+  json: PutPayload<NoInfer<T>>,
+  autoLogoutOnAuthError?: boolean,
+  requestOptions?: ClusterRequestParams
+): Promise<T | Response>;
+export function put<T extends KubeObjectInterface = KubeObjectInterface>(
+  url: string,
+  json: PutPayload<NoInfer<T>>,
   autoLogoutOnAuthError = true,
   requestOptions: ClusterRequestParams = {}
-) {
+): Promise<T | Response> {
   const body = JSON.stringify(json);
   const { cluster: clusterName, ...restOptions } = requestOptions;
   const opts = {
@@ -335,5 +527,3 @@ export function remove(url: string, requestOptions: ClusterRequestParams = {}) {
   const opts = { method: 'DELETE', headers: JSON_HEADERS, cluster, ...restOptions };
   return clusterRequest(url, opts);
 }
-
-// @todo: apiEndpoint.put has a type of any, which needs improving.

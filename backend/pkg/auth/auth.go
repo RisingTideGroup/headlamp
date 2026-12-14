@@ -18,6 +18,7 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -27,6 +28,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -40,15 +42,87 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/oauth2"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
 	oldTokenTTL          = time.Second * 10 // seconds
 	oidcKeyPrefix        = "oidc-token-"
-	oidcIDTokenKeyPrefix = "oidc-id-token-" // #nosec G101 -- cache key prefix, not a credential
+	oidcIDTokenKeyPrefix = "oidc-id-token-"    // #nosec G101 -- cache key prefix, not a credential
+	oidcOwnerKeyPrefix   = "oidc-token-owner-" // #nosec G101 -- cache key prefix, not a credential
 	defaultIDTokenTTL    = 24 * time.Hour
 	clusterLogField      = "cluster"
 )
+
+type oidcRefreshResult struct {
+	token        *oauth2.Token
+	notification atomic.Bool
+}
+
+var oidcRefreshGroup singleflight.Group
+
+func oidcRefreshOwnerValue(clientID, issuerURL string) string {
+	return clientID + "\x00" + issuerURL
+}
+
+// CacheOIDCRefreshOwner binds a cached refresh token to trusted OIDC settings.
+func CacheOIDCRefreshOwner(
+	ctx context.Context,
+	tokenCache cache.Cache[interface{}],
+	authToken string,
+	clientID string,
+	issuerURL string,
+	sessionTTL ...time.Duration,
+) error {
+	ttl := defaultIDTokenTTL
+	if len(sessionTTL) > 0 {
+		ttl = sessionTTL[0]
+	}
+
+	if ttl <= 0 {
+		ttl = defaultIDTokenTTL
+	}
+
+	return tokenCache.SetWithTTL(
+		ctx,
+		oidcOwnerKeyPrefix+authToken,
+		oidcRefreshOwnerValue(clientID, issuerURL),
+		ttl,
+	)
+}
+
+func requireOIDCRefreshOwner(
+	ctx context.Context,
+	tokenCache cache.Cache[interface{}],
+	authToken string,
+	clientID string,
+	issuerURL string,
+) error {
+	value, err := tokenCache.Get(ctx, oidcOwnerKeyPrefix+authToken)
+	if err != nil {
+		return fmt.Errorf("getting OIDC refresh owner: %w", err)
+	}
+
+	owner, ok := value.(string)
+	if !ok || owner != oidcRefreshOwnerValue(clientID, issuerURL) {
+		return errors.New("OIDC refresh token is not owned by this issuer and client")
+	}
+
+	return nil
+}
+
+func expireOIDCRefreshOwner(
+	ctx context.Context,
+	tokenCache cache.Cache[interface{}],
+	authToken string,
+) error {
+	if err := tokenCache.UpdateTTL(ctx, oidcOwnerKeyPrefix+authToken, oldTokenTTL); err != nil &&
+		!errors.Is(err, cache.ErrNotFound) {
+		return err
+	}
+
+	return nil
+}
 
 const JWTExpirationTTL = 10 * time.Second // seconds
 
@@ -92,13 +166,41 @@ func BearerTokenValue(token string) string {
 	return strings.TrimSpace(token)
 }
 
+// StripBaseURL removes baseURL from the start of path so that a request made
+// under a path-based base URL can be matched against the /clusters/... routes.
+// The base URL only matches up to a "/" boundary, so "/foo" doesn't strip
+// "/foobar". The path is returned unchanged when it doesn't start with baseURL.
+func StripBaseURL(path, baseURL string) string {
+	baseURL = strings.TrimSuffix(baseURL, "/")
+	if baseURL == "" {
+		return path
+	}
+
+	if path == baseURL {
+		return "/"
+	}
+
+	if strings.HasPrefix(path, baseURL+"/") {
+		return path[len(baseURL):]
+	}
+
+	return path
+}
+
 // ParseClusterAndToken extracts the cluster name from the URL path and
 // the Bearer token from the Authorization header of the HTTP request, falling
 // back to the cluster cookie when the header is missing.
 func ParseClusterAndToken(r *http.Request) (string, string) {
+	return ParseClusterAndTokenWithBaseURL(r, "")
+}
+
+// ParseClusterAndTokenWithBaseURL is like ParseClusterAndToken, but first
+// strips baseURL from the request path, for when Headlamp is served under a
+// path-based base URL.
+func ParseClusterAndTokenWithBaseURL(r *http.Request, baseURL string) (string, string) {
 	cluster := ""
 
-	matches := clusterPathRegex.FindStringSubmatch(r.URL.Path)
+	matches := clusterPathRegex.FindStringSubmatch(StripBaseURL(r.URL.Path, baseURL))
 	if len(matches) > 1 {
 		cluster = matches[1]
 	}
@@ -138,23 +240,28 @@ func GetExpiryUnixTimeUTC(tokenPayload map[string]interface{}) (time.Time, error
 	return time.Unix(int64(exp), 0).UTC(), nil
 }
 
-// IsTokenAboutToExpire reports whether the given token is within JWTExpirationTTL
-// of its expiry time.
-func IsTokenAboutToExpire(token string) bool {
+// TokenExpiry returns a JWT's signed payload expiry without validating the signature.
+func TokenExpiry(token string) (time.Time, bool) {
 	parts := strings.SplitN(token, ".", 3)
 	if len(parts) != 3 || parts[1] == "" {
-		return false
+		return time.Time{}, false
 	}
 
 	payload, err := DecodeBase64JSON(parts[1])
 	if err != nil {
-		logger.Log(logger.LevelError, nil, err, "failed to decode payload")
-		return false
+		return time.Time{}, false
 	}
 
-	expiryUnixTimeUTC, err := GetExpiryUnixTimeUTC(payload)
-	if err != nil {
-		logger.Log(logger.LevelError, nil, err, "failed to get expiry time")
+	expiry, err := GetExpiryUnixTimeUTC(payload)
+
+	return expiry, err == nil
+}
+
+// IsTokenAboutToExpire reports whether the given token is within JWTExpirationTTL
+// of its expiry time.
+func IsTokenAboutToExpire(token string) bool {
+	expiryUnixTimeUTC, ok := TokenExpiry(token)
+	if !ok {
 		return false
 	}
 
@@ -321,26 +428,9 @@ func GetNewToken(clientID, clientSecret string, tokenCache cache.Cache[interface
 // re-enabling verification while trusting the supplied certificate bundle.
 func ConfigureTLSContext(ctx context.Context, skipTLSVerify *bool, caCert *string) context.Context {
 	if skipTLSVerify != nil && *skipTLSVerify {
-		base, ok := http.DefaultTransport.(*http.Transport)
-		if !ok {
-			logger.Log(logger.LevelError, nil,
-				errors.New("http.DefaultTransport is not *http.Transport"),
-				"failed to configure TLS transport")
-
-			return ctx
-		}
-
-		tlsSkipTransport := base.Clone()
-
-		//nolint:gosec // Insecure skip verify explicitly requested by configuration
-		tlsCfg := &tls.Config{InsecureSkipVerify: true}
-		if base.TLSClientConfig != nil {
-			tlsCfg = base.TLSClientConfig.Clone()
-			tlsCfg.InsecureSkipVerify = true
-		}
-
-		tlsSkipTransport.TLSClientConfig = tlsCfg
-		ctx = oidc.ClientContext(ctx, &http.Client{Transport: tlsSkipTransport})
+		ctx = configureTLSClientContext(ctx, func(config *tls.Config) {
+			config.InsecureSkipVerify = true
+		})
 	}
 
 	if caCert != nil && *caCert != "" {
@@ -352,30 +442,38 @@ func ConfigureTLSContext(ctx context.Context, skipTLSVerify *bool, caCert *strin
 			return ctx
 		}
 
-		base, ok := http.DefaultTransport.(*http.Transport)
-		if !ok {
-			logger.Log(logger.LevelError, nil,
-				errors.New("http.DefaultTransport is not *http.Transport"),
-				"failed to configure TLS transport")
-
-			return ctx
-		}
-
-		customTransport := base.Clone()
-
-		tlsCfg := &tls.Config{RootCAs: caCertPool}
-		if base.TLSClientConfig != nil {
-			tlsCfg = base.TLSClientConfig.Clone()
-			tlsCfg.RootCAs = caCertPool
-		}
-
-		tlsCfg.InsecureSkipVerify = false
-
-		customTransport.TLSClientConfig = tlsCfg
-		ctx = oidc.ClientContext(ctx, &http.Client{Transport: customTransport})
+		ctx = configureTLSClientContext(ctx, func(config *tls.Config) {
+			config.RootCAs = caCertPool
+			config.InsecureSkipVerify = false
+		})
 	}
 
 	return ctx
+}
+
+func configureTLSClientContext(
+	ctx context.Context, configure func(*tls.Config),
+) context.Context {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		logger.Log(logger.LevelError, nil,
+			errors.New("http.DefaultTransport is not *http.Transport"),
+			"failed to configure TLS transport")
+
+		return ctx
+	}
+
+	transport := base.Clone()
+
+	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	if base.TLSClientConfig != nil {
+		config = base.TLSClientConfig.Clone()
+	}
+
+	configure(config)
+	transport.TLSClientConfig = config
+
+	return oidc.ClientContext(ctx, &http.Client{Transport: transport})
 }
 
 // WithClientTimeout returns a context whose HTTP client, the one oidc.ClientContext stores,
@@ -405,6 +503,10 @@ func RefreshAndCacheNewToken(ctx context.Context, oidcAuthConfig *kubeconfig.Oid
 	tokenType, token, issuerURL, validatorIssuerURL string,
 	sessionTTL time.Duration,
 ) (*oauth2.Token, error) {
+	if err := requireOIDCRefreshOwner(ctx, cache, token, oidcAuthConfig.ClientID, issuerURL); err != nil {
+		return nil, err
+	}
+
 	ctx = ConfigureTLSContext(ctx, oidcAuthConfig.SkipTLSVerify, oidcAuthConfig.CACert)
 
 	if validatorIssuerURL != "" {
@@ -431,6 +533,21 @@ func RefreshAndCacheNewToken(ctx context.Context, oidcAuthConfig *kubeconfig.Oid
 		return nil, fmt.Errorf("refreshing token: %w", err)
 	}
 
+	newAuthToken := oauthTokenValue(newToken, tokenType)
+	if newAuthToken != "" {
+		if err := CacheOIDCRefreshOwner(
+			ctx, cache, newAuthToken, oidcAuthConfig.ClientID, issuerURL, sessionTTL,
+		); err != nil {
+			return nil, fmt.Errorf("binding refreshed token: %w", err)
+		}
+
+		if newAuthToken != token {
+			if err := expireOIDCRefreshOwner(ctx, cache, token); err != nil {
+				return nil, fmt.Errorf("expiring previous refresh owner: %w", err)
+			}
+		}
+	}
+
 	return newToken, nil
 }
 
@@ -443,6 +560,8 @@ type MeHandlerOptions struct {
 	GroupsPaths string
 	// UserInfoURL is the URL to fetch additional user info for the /me endpoint.
 	UserInfoURL string
+	// BaseURL is the path Headlamp is served under, if any.
+	BaseURL string
 	// ProxyAuthEnabled indicates if the identity proxy bypass is enabled
 	ProxyAuthEnabled        bool
 	ProxyAuthUsernameHeader string
@@ -498,7 +617,7 @@ func HandleMe(opts MeHandlerOptions) http.HandlerFunc {
 			return
 		}
 
-		requestCluster, token := ParseClusterAndToken(r)
+		requestCluster, token := ParseClusterAndTokenWithBaseURL(r, opts.BaseURL)
 
 		if requestCluster == "" {
 			requestCluster = clusterName
@@ -808,21 +927,37 @@ func RefreshAndSetToken(params RefreshAndSetTokenParams) {
 		tokenType = "access_token"
 	}
 
-	idpIssuerURL := params.OIDCIdpIssuerURL
+	idpIssuerURL := params.OIDCAuthConfig.IdpIssuerURL
 	if idpIssuerURL == "" {
-		idpIssuerURL = params.OIDCAuthConfig.IdpIssuerURL
+		idpIssuerURL = params.OIDCIdpIssuerURL
 	}
 
-	newToken, err := RefreshAndCacheNewToken(
-		params.Ctx,
-		params.OIDCAuthConfig,
+	refreshKey := fmt.Sprintf(
+		"%T:%p:%s:%s:%x",
+		params.Cache,
 		params.Cache,
 		tokenType,
-		params.Token,
 		idpIssuerURL,
-		params.OIDCValidatorIdpIssuerURL,
-		time.Duration(params.SessionTTL)*time.Second,
+		sha256.Sum256([]byte(params.Token)),
 	)
+
+	value, err, _ := oidcRefreshGroup.Do(refreshKey, func() (interface{}, error) {
+		token, refreshErr := RefreshAndCacheNewToken(
+			params.Ctx,
+			params.OIDCAuthConfig,
+			params.Cache,
+			tokenType,
+			params.Token,
+			idpIssuerURL,
+			params.OIDCValidatorIdpIssuerURL,
+			time.Duration(params.SessionTTL)*time.Second,
+		)
+		if refreshErr != nil {
+			return nil, refreshErr
+		}
+
+		return &oidcRefreshResult{token: token}, nil
+	})
 	if err != nil {
 		logger.Log(logger.LevelError, map[string]string{clusterLogField: params.Cluster},
 			err, "failed to refresh token")
@@ -831,6 +966,9 @@ func RefreshAndSetToken(params RefreshAndSetTokenParams) {
 
 		return
 	}
+
+	refreshResult := value.(*oidcRefreshResult)
+	newToken := refreshResult.token
 
 	if newToken == nil {
 		return
@@ -864,6 +1002,10 @@ func RefreshAndSetToken(params RefreshAndSetTokenParams) {
 
 	// The current request must use the renewed credential, not only the next browser request.
 	params.Request.Header.Set("Authorization", "Bearer "+newTokenString)
+
+	if newTokenString != params.Token && refreshResult.notification.CompareAndSwap(false, true) {
+		params.Writer.Header().Set(authChangeHeader, "1")
+	}
 
 	params.TelemetryHandler.RecordEvent(params.Span, "Token refreshed successfully")
 }

@@ -16,20 +16,31 @@
 
 import { useTranslation } from 'react-i18next';
 import { useParams } from 'react-router-dom';
+import type { LabelSelector } from '../../lib/k8s/cluster';
 import MutatingAdmissionPolicy from '../../lib/k8s/mutatingAdmissionPolicy';
 import type { KubeRuleWithOperations } from '../../lib/k8s/mutatingWebhookConfiguration';
 import { ConditionsTable, DetailsGrid } from '../common/Resource';
+import { MatchExpressions } from '../common/Resource/MatchExpressions';
 import SectionBox from '../common/SectionBox';
 import SimpleTable from '../common/SimpleTable';
 
 function ruleRows(
-  includeRules: KubeRuleWithOperations[] = [],
-  excludeRules: KubeRuleWithOperations[] = []
+  includeRules?: KubeRuleWithOperations[] | null,
+  excludeRules?: KubeRuleWithOperations[] | null
 ) {
   return [
-    ...includeRules.map(rule => ({ ...rule, ruleType: 'include' })),
-    ...excludeRules.map(rule => ({ ...rule, ruleType: 'exclude' })),
+    ...(includeRules ?? []).map(rule => ({ ...rule, ruleType: 'include' })),
+    ...(excludeRules ?? []).map(rule => ({ ...rule, ruleType: 'exclude' })),
   ];
+}
+
+// The API server defaults both selectors to {}, which matches everything, so
+// only a selector with labels or expressions narrows what the policy mutates.
+function isRestrictive(selector?: LabelSelector) {
+  return (
+    Object.keys(selector?.matchLabels ?? {}).length > 0 ||
+    (selector?.matchExpressions?.length ?? 0) > 0
+  );
 }
 
 export default function MutatingAdmissionPolicyDetails(props: { name?: string; cluster?: string }) {
@@ -63,6 +74,31 @@ export default function MutatingAdmissionPolicyDetails(props: { name?: string; c
               [item.spec?.paramKind?.apiVersion, item.spec?.paramKind?.kind]
                 .filter(Boolean)
                 .join(' ') || '-',
+          },
+          {
+            name: t('Match Policy'),
+            value: item.spec?.matchConstraints?.matchPolicy,
+            hide: !item.spec?.matchConstraints?.matchPolicy,
+          },
+          {
+            name: t('Namespace Selector'),
+            value: (
+              <MatchExpressions
+                matchLabels={item.spec?.matchConstraints?.namespaceSelector?.matchLabels}
+                matchExpressions={item.spec?.matchConstraints?.namespaceSelector?.matchExpressions}
+              />
+            ),
+            hide: !isRestrictive(item.spec?.matchConstraints?.namespaceSelector),
+          },
+          {
+            name: t('Object Selector'),
+            value: (
+              <MatchExpressions
+                matchLabels={item.spec?.matchConstraints?.objectSelector?.matchLabels}
+                matchExpressions={item.spec?.matchConstraints?.objectSelector?.matchExpressions}
+              />
+            ),
+            hide: !isRestrictive(item.spec?.matchConstraints?.objectSelector),
           },
         ]
       }
@@ -108,7 +144,9 @@ export default function MutatingAdmissionPolicyDetails(props: { name?: string; c
                     },
                     {
                       label: t('API Groups'),
-                      getter: rule => rule.apiGroups?.join(', '),
+                      // "" is the core API group, which the resource map also calls core.
+                      getter: rule =>
+                        rule.apiGroups?.map((group: string) => group || 'core').join(', '),
                     },
                     {
                       label: t('API Versions'),
@@ -145,6 +183,26 @@ export default function MutatingAdmissionPolicyDetails(props: { name?: string; c
                     {
                       label: t('translation|Expression'),
                       getter: condition => condition.expression,
+                    },
+                  ]}
+                />
+              </SectionBox>
+            ),
+          },
+          {
+            id: 'headlamp.mutating-admission-policy-variables',
+            section: !!item.spec?.variables?.length && (
+              <SectionBox title={t('translation|Variables')}>
+                <SimpleTable
+                  data={item.spec.variables}
+                  columns={[
+                    {
+                      label: t('translation|Name'),
+                      getter: variable => variable.name,
+                    },
+                    {
+                      label: t('translation|Expression'),
+                      getter: variable => variable.expression,
                     },
                   ]}
                 />

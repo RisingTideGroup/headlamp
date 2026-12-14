@@ -22,4 +22,9 @@ export const AllowedNamespacesResolutionContext = React.createContext('');
 export const AllowedNamespacesSelectorContext = React.createContext<{
   registerCluster: (cluster: string) => () => void;
   waiting: boolean;
+  discoveryWaiting?: boolean;
+  /** The clusters the provider resolves. */
+  clusters?: string[];
+  /** Clusters whose namespace discovery has no result yet for the current identity. */
+  discoveryPendingClusters?: string[];
 } | null>(null);

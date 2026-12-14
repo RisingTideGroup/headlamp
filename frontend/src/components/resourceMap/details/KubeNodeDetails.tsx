@@ -16,6 +16,8 @@
 
 import { Box } from '@mui/system';
 import { lazy, memo, ReactElement, Suspense, useEffect } from 'react';
+import CertificateSigningRequestDetails from '../../certificatesigningrequest/Details';
+import ClusterTrustBundleDetails from '../../clustertrustbundle/Details';
 // We use React.lazy below to load the workload classes so we don't create circular dependencies.
 import CompositePodGroupDetails from '../../compositePodGroup/Details';
 import ConfigDetails from '../../configmap/Details';
@@ -144,6 +146,8 @@ const kindComponentMap: Record<
   ResourceSlice: ResourceSliceDetails,
   ResourceQuota: ResourceQuotaDetails,
   ClusterRole: RoleDetails,
+  ClusterRoleBinding: RoleBindingDetails,
+  ClusterTrustBundle: ClusterTrustBundleDetails,
   Role: RoleDetails,
   RoleBinding: RoleBindingDetails,
   RuntimeClass: RuntimeClassDetails,
@@ -159,6 +163,7 @@ const kindComponentMap: Record<
   MutatingAdmissionPolicyBinding: MutatingAdmissionPolicyBindingDetails,
   MutatingWebhookConfiguration: MutatingWebhookConfigList,
   ValidatingWebhookConfiguration: ValidatingWebhookConfigurationDetails,
+  CertificateSigningRequest: CertificateSigningRequestDetails,
   IngressClass: IngressClassDetails,
   CustomResourceDefinition: CustomResourceDefinitionDetails,
   crd: CustomResourceDefinitionDetails,
@@ -222,8 +227,7 @@ export const KubeObjectDetails = memo(
           `No details component for kind ${kind} was found. See KubeNodeDetails.tsx for more info`
         );
       }
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [kind, kindComponentMap]);
+    }, [kind]);
 
     return (
       <DetailsGridContext.Provider value={{ isInPanel: true }}>

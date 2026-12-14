@@ -26,7 +26,11 @@ import Settings from '../../components/App/Settings';
 import SettingsCluster from '../../components/App/Settings/SettingsCluster';
 import SettingsClusters from '../../components/App/Settings/SettingsClusters';
 import AuthChooser from '../../components/authchooser';
+import CertificateSigningRequestDetails from '../../components/certificatesigningrequest/Details';
+import CertificateSigningRequestList from '../../components/certificatesigningrequest/List';
 import Overview from '../../components/cluster/Overview';
+import ClusterTrustBundleDetails from '../../components/clustertrustbundle/Details';
+import ClusterTrustBundleList from '../../components/clustertrustbundle/List';
 import { PageGrid } from '../../components/common/Resource/Resource';
 import CompositePodGroupDetails from '../../components/compositePodGroup/Details';
 import CompositePodGroupList from '../../components/compositePodGroup/List';
@@ -41,6 +45,7 @@ import DaemonSetList from '../../components/daemonset/List';
 import DeploymentsList from '../../components/deployments/List';
 import DeviceClassDetails from '../../components/device/DeviceClassDetails';
 import DeviceClassList from '../../components/device/DeviceClassList';
+import PoolAvailability from '../../components/device/PoolAvailability';
 import ResourceClaimDetails from '../../components/device/ResourceClaimDetails';
 import ResourceClaimList from '../../components/device/ResourceClaimList';
 import ResourceClaimTemplateDetails from '../../components/device/ResourceClaimTemplateDetails';
@@ -667,6 +672,32 @@ const defaultRoutes: { [routeName: string]: Route } = {
     sidebar: 'serviceAccounts',
     component: () => <ServiceAccountDetails />,
   },
+  certificateSigningRequests: {
+    path: '/certificatesigningrequests',
+    exact: true,
+    name: 'Certificate Signing Requests',
+    sidebar: 'certificateSigningRequests',
+    component: () => <CertificateSigningRequestList />,
+  },
+  certificateSigningRequest: {
+    path: '/certificatesigningrequests/:name',
+    exact: true,
+    sidebar: 'certificateSigningRequests',
+    component: () => <CertificateSigningRequestDetails />,
+  },
+  clusterTrustBundles: {
+    path: '/clustertrustbundles',
+    exact: true,
+    name: 'Cluster Trust Bundles',
+    sidebar: 'clusterTrustBundles',
+    component: () => <ClusterTrustBundleList />,
+  },
+  clusterTrustBundle: {
+    path: '/clustertrustbundles/:name',
+    exact: true,
+    sidebar: 'clusterTrustBundles',
+    component: () => <ClusterTrustBundleDetails />,
+  },
   roles: {
     path: '/roles',
     exact: true,
@@ -860,6 +891,13 @@ const defaultRoutes: { [routeName: string]: Route } = {
     name: 'Resource Slice',
     sidebar: 'resourceSlices',
     component: () => <ResourceSliceDetails />,
+  },
+  poolAvailability: {
+    path: '/poolavailability',
+    exact: true,
+    name: 'Pool Availability',
+    sidebar: 'poolAvailability',
+    component: () => <PoolAvailability />,
   },
   priorityclasses: {
     path: '/priorityclasses',

@@ -23,12 +23,15 @@ import { getCluster } from '../cluster';
 import { clusterRequest } from './api/v1/clusterRequests';
 import { ApiError } from './api/v2/ApiError';
 import { Cluster, LabelSelector, StringDict } from './cluster';
+
 export { ResourceClasses } from './resourceClasses';
 import { matchExpressionSimplifier, matchLabelsSimplifier } from './labelSelector';
 
 // Defined in a leaf module so resource classes can use them without importing
 // this file, which re-exports ResourceClasses and would create a cycle.
 export { matchExpressionSimplifier, matchLabelsSimplifier };
+
+export { getResourceClass } from './getResourceClass';
 
 /** Hook for getting or fetching the clusters configuration.
  * This gets the clusters from the redux store. The redux store is updated
@@ -39,19 +42,15 @@ export { matchExpressionSimplifier, matchLabelsSimplifier };
  * */
 export function useClustersConf(): ConfigState['allClusters'] {
   const state = useTypedSelector(state => state.config);
-  const clusters = _.cloneDeep(state.clusters || {});
-  const allClusters = _.cloneDeep(state.allClusters || {});
-  Object.assign(allClusters, clusters);
-
-  if (state.statelessClusters) {
-    // Combine statelessClusters with clusters
-    const statelessClusters = _.cloneDeep(state.statelessClusters || {});
-    Object.assign(allClusters, statelessClusters);
-  }
-
   return useMemo(
-    () => (state.clusters === null ? null : allClusters),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    () =>
+      state.clusters === null
+        ? null
+        : _.cloneDeep({
+            ...state.allClusters,
+            ...state.clusters,
+            ...state.statelessClusters,
+          }),
     [state.clusters, state.allClusters, state.statelessClusters]
   );
 }
@@ -157,6 +156,8 @@ export function useClustersVersion(clusters: Cluster[]) {
 
 // Other exports that can be used by plugins:
 export * as cluster from './cluster';
+export * as certificateSigningRequest from './certificateSigningRequest';
+export * as clusterTrustBundle from './clusterTrustBundle';
 export * as clusterRole from './clusterRole';
 export * as clusterRoleBinding from './clusterRoleBinding';
 export * as configMap from './configMap';

@@ -19,6 +19,7 @@ package kubeconfig
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -46,6 +47,7 @@ import (
 	inventorymetadata "github.com/kubernetes-sigs/headlamp/backend/pkg/clusterinventory/metadata"
 	"github.com/kubernetes-sigs/headlamp/backend/pkg/exec"
 	"github.com/kubernetes-sigs/headlamp/backend/pkg/logger"
+	"github.com/kubernetes-sigs/headlamp/backend/pkg/networkpolicy"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/pkg/apis/clientauthentication"
 	rest "k8s.io/client-go/rest"
@@ -124,6 +126,9 @@ func buildUserAgent() string {
 // DefaultInClusterContextName is the default name used for the in-cluster context.
 const DefaultInClusterContextName = "main"
 
+// logFieldContext is the structured-log field name for context names.
+const logFieldContext = "context"
+
 const (
 	KubeConfig = 1 << iota
 	DynamicCluster
@@ -141,6 +146,10 @@ type DiscoveryOrigin struct {
 	Name        string
 	Entry       string
 }
+
+// proxyMu guards the lazily set up proxy field of every Context. It is package-level rather than a
+// field because Context is copied by value in many places, which would copy a lock (go vet copylocks).
+var proxyMu sync.RWMutex
 
 // Context contains all information related to a kubernetes context.
 type Context struct {
@@ -164,6 +173,25 @@ type Context struct {
 	ClusterID string `json:"clusterID"`
 	// ClusterInventory stores metadata copied from a Cluster Inventory ClusterProfile.
 	ClusterInventory *inventorymetadata.Metadata `json:"clusterInventory,omitempty"`
+	// DynamicClusterAllowances is server configuration, never wire input.
+	DynamicClusterAllowances networkpolicy.Allowances `json:"-"`
+	// TrustedDynamicAPIProxy carries a server-matched proxy identity without
+	// reintroducing the caller's auth provider.
+	TrustedDynamicAPIProxy *APIProxySettings `json:"-"`
+	// CallerDynamicCluster preserves caller TLS settings before a trusted
+	// destination supplies its CA and server name for request forwarding.
+	CallerDynamicCluster *api.Cluster `json:"-"`
+	// SharedDynamicCluster marks a caller-supplied context in a multi-user
+	// deployment. Desktop persisted dynamic contexts retain local compatibility.
+	SharedDynamicCluster bool `json:"-"`
+	// OwnerID scopes stateless dynamic state to a server-validated user.
+	OwnerID string `json:"-"`
+	// ConnectionID binds an owned stateless route to the complete supplied
+	// kubeconfig, preventing one owner's parallel capabilities from colliding.
+	ConnectionID string `json:"-"`
+	// ForwardRequestCredentials is set only when an authenticated owner's
+	// dynamic destination matches a stable trusted connection identity.
+	ForwardRequestCredentials bool `json:"-"`
 }
 
 // Copy creates a deep copy of the Context, excluding the proxy field which is created on demand.
@@ -200,22 +228,37 @@ func (c *Context) Copy() *Context {
 	}
 
 	return &Context{
-		Discovery:             origin,
-		DiscoveryMetadata:     metadata,
-		Presentation:          c.Presentation.Copy(),
-		Name:                  c.Name,
-		KubeContext:           kubeContext,
-		Cluster:               cluster,
-		AuthInfo:              authInfo,
-		Source:                c.Source,
-		OidcConf:              c.OidcConf.Copy(),
-		Internal:              c.Internal,
-		Error:                 c.Error,
-		KubeConfigPath:        c.KubeConfigPath,
-		KubeConfigContextName: c.KubeConfigContextName,
-		ClusterID:             c.ClusterID,
-		ClusterInventory:      c.ClusterInventory.DeepCopy(),
+		Discovery:                 origin,
+		DiscoveryMetadata:         metadata,
+		Presentation:              c.Presentation.Copy(),
+		Name:                      c.Name,
+		KubeContext:               kubeContext,
+		Cluster:                   cluster,
+		AuthInfo:                  authInfo,
+		Source:                    c.Source,
+		OidcConf:                  c.OidcConf.Copy(),
+		Internal:                  c.Internal,
+		Error:                     c.Error,
+		KubeConfigPath:            c.KubeConfigPath,
+		KubeConfigContextName:     c.KubeConfigContextName,
+		ClusterID:                 c.ClusterID,
+		ClusterInventory:          c.ClusterInventory.DeepCopy(),
+		DynamicClusterAllowances:  c.DynamicClusterAllowances.Copy(),
+		TrustedDynamicAPIProxy:    c.TrustedDynamicAPIProxy.Copy(),
+		CallerDynamicCluster:      deepCopyCluster(c.CallerDynamicCluster),
+		SharedDynamicCluster:      c.SharedDynamicCluster,
+		OwnerID:                   c.OwnerID,
+		ConnectionID:              c.ConnectionID,
+		ForwardRequestCredentials: c.ForwardRequestCredentials,
 	}
+}
+
+func deepCopyCluster(cluster *api.Cluster) *api.Cluster {
+	if cluster == nil {
+		return nil
+	}
+
+	return cluster.DeepCopy()
 }
 
 // UsesInClusterServiceAccountToken reports whether this context should authenticate
@@ -287,6 +330,17 @@ type APIProxySettings struct {
 	CACert string
 	// SkipTLSVerify disables verification of the proxy certificate. Testing only.
 	SkipTLSVerify bool
+}
+
+// Copy creates a deep copy of APIProxySettings.
+func (p *APIProxySettings) Copy() *APIProxySettings {
+	if p == nil {
+		return nil
+	}
+
+	copy := *p
+
+	return &copy
 }
 
 // Copy creates a deep copy of the OidcConfig.
@@ -427,6 +481,7 @@ func (c *Context) ClientConfig() clientcmd.ClientConfig {
 	}
 
 	conf := api.Config{
+		CurrentContext: c.Name,
 		Clusters: map[string]*api.Cluster{
 			c.KubeContext.Cluster: c.Cluster,
 		},
@@ -453,19 +508,199 @@ type apiProxyClientConfig struct {
 	context *Context
 }
 
-func (a *apiProxyClientConfig) RawConfig() (api.Config, error) { return a.base.RawConfig() }
+// sharedCredentialSources are the credential settings of a caller-supplied
+// kubeconfig that name a file or program on the Headlamp host, or delegate
+// token acquisition to it. Shared deployments accept only inline credentials.
+type sharedCredentialSources struct {
+	// caFile is the cluster's certificate-authority file path.
+	caFile string
+	// tokenFile is the user's bearer token file path.
+	tokenFile string
+	// certFile is the user's client certificate file path.
+	certFile string
+	// keyFile is the user's client key file path.
+	keyFile string
+	// exec reports an exec credential plugin.
+	exec bool
+	// authProvider reports an auth-provider, such as the legacy OIDC provider.
+	authProvider bool
+	// serverOIDC reports Headlamp OIDC settings attached to the context.
+	serverOIDC bool
+	// persister reports a client-go auth config persister, which writes
+	// refreshed credentials on the host.
+	persister bool
+}
+
+// sharedCredentialRules pairs each forbidden credential source with the name
+// reported when a shared dynamic kubeconfig uses it.
+var sharedCredentialRules = []struct {
+	violated func(sharedCredentialSources) bool
+	source   string
+}{
+	{func(s sharedCredentialSources) bool { return s.caFile != "" }, "certificate-authority files"},
+	{func(s sharedCredentialSources) bool { return s.tokenFile != "" }, "token files"},
+	{func(s sharedCredentialSources) bool { return s.certFile != "" }, "client-certificate files"},
+	{func(s sharedCredentialSources) bool { return s.keyFile != "" }, "client-key files"},
+	{func(s sharedCredentialSources) bool { return s.exec }, "exec authentication"},
+	{func(s sharedCredentialSources) bool { return s.authProvider }, "auth-provider or OIDC authentication"},
+	{func(s sharedCredentialSources) bool { return s.serverOIDC }, "server OIDC configuration"},
+	{func(s sharedCredentialSources) bool { return s.persister }, "persisted authentication"},
+}
+
+// validate returns an error naming the first forbidden credential source set
+// in s, or nil when s uses only inline credentials.
+func (s sharedCredentialSources) validate() error {
+	for _, rule := range sharedCredentialRules {
+		if rule.violated(s) {
+			return fmt.Errorf("dynamic kubeconfig cannot use %s", rule.source)
+		}
+	}
+
+	return nil
+}
+
+// kubeconfigCredentialSources collects the host-backed credential sources
+// named by cluster and authInfo. Either may be nil.
+func kubeconfigCredentialSources(cluster *api.Cluster, authInfo *api.AuthInfo) sharedCredentialSources {
+	var sources sharedCredentialSources
+
+	if cluster != nil {
+		sources.caFile = cluster.CertificateAuthority
+	}
+
+	if authInfo != nil {
+		sources.tokenFile = authInfo.TokenFile
+		sources.certFile = authInfo.ClientCertificate
+		sources.keyFile = authInfo.ClientKey
+		sources.exec = authInfo.Exec != nil
+		sources.authProvider = authInfo.AuthProvider != nil
+	}
+
+	return sources
+}
+
+// validateDynamicCredentials rejects host-backed credential sources on a
+// shared dynamic context. Other contexts, including desktop dynamic clusters,
+// may use them and always pass.
+func (c *Context) validateDynamicCredentials() error {
+	if c == nil || c.Source != DynamicCluster || !c.SharedDynamicCluster {
+		return nil
+	}
+
+	sources := kubeconfigCredentialSources(c.Cluster, c.AuthInfo)
+	sources.serverOIDC = c.OidcConf != nil
+
+	return sources.validate()
+}
+
+// ConfigureSharedDynamic restricts a caller-supplied context at the shared
+// deployment boundary and validates all credential sources before it is cached.
+func (c *Context) ConfigureSharedDynamic(allowances networkpolicy.Allowances) error {
+	c.SharedDynamicCluster = true
+
+	c.DynamicClusterAllowances = allowances.Copy()
+
+	return c.validateDynamicCredentials()
+}
+
+// validateSharedDynamicKubeconfig checks every cluster and user entry in
+// config, including unreferenced ones, against the shared credential rules. A
+// nil config passes.
+func validateSharedDynamicKubeconfig(config *api.Config) error {
+	if config == nil {
+		return nil
+	}
+
+	for _, cluster := range config.Clusters {
+		if err := kubeconfigCredentialSources(cluster, nil).validate(); err != nil {
+			return err
+		}
+	}
+
+	for _, authInfo := range config.AuthInfos {
+		if err := kubeconfigCredentialSources(nil, authInfo).validate(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ValidateSharedDynamicKubeconfig validates every cluster and auth entry of a
+// browser-delivered kubeconfig against the shared deployment rules, including
+// entries no context references.
+func ValidateSharedDynamicKubeconfig(encoded string) error {
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return fmt.Errorf("error decoding base64 kubeconfig: %w", err)
+	}
+
+	config, err := clientcmd.Load(data)
+	if err != nil {
+		return fmt.Errorf("error loading kubeconfig: %w", err)
+	}
+
+	return validateSharedDynamicKubeconfig(config)
+}
+
+// validateDynamicRESTConfig applies the shared credential rules to the final
+// rest.Config of a shared dynamic context, catching sources added after
+// kubeconfig validation. It does nothing when shared is false.
+func validateDynamicRESTConfig(shared bool, config *rest.Config) error {
+	if !shared || config == nil {
+		return nil
+	}
+
+	return sharedCredentialSources{
+		caFile:       config.CAFile,
+		tokenFile:    config.BearerTokenFile,
+		certFile:     config.CertFile,
+		keyFile:      config.KeyFile,
+		exec:         config.ExecProvider != nil,
+		authProvider: config.AuthProvider != nil,
+		persister:    config.AuthConfigPersister != nil,
+	}.validate()
+}
+
+// RawConfig returns the base raw kubeconfig after rejecting forbidden
+// credential sources on a shared dynamic context.
+func (a *apiProxyClientConfig) RawConfig() (api.Config, error) {
+	if err := a.context.validateDynamicCredentials(); err != nil {
+		return api.Config{}, err
+	}
+
+	return a.base.RawConfig()
+}
 
 func (a *apiProxyClientConfig) Namespace() (string, bool, error) { return a.base.Namespace() }
 
 func (a *apiProxyClientConfig) ConfigAccess() clientcmd.ConfigAccess { return a.base.ConfigAccess() }
 
+// ClientConfig returns the rest.Config for the context, redirected to its API
+// proxy when one is configured. For shared dynamic contexts it rejects
+// host-backed credentials and installs the destination dial policy.
 func (a *apiProxyClientConfig) ClientConfig() (*rest.Config, error) {
+	if err := a.context.validateDynamicCredentials(); err != nil {
+		return nil, err
+	}
+
 	conf, err := a.base.ClientConfig()
 	if err != nil {
 		return nil, err
 	}
 
-	return a.context.applyAPIProxy(conf)
+	conf, err = a.context.applyAPIProxy(conf)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := validateDynamicRESTConfig(a.context.SharedDynamicCluster, conf); err != nil {
+		return nil, err
+	}
+
+	applyDynamicTransportPolicy(a.context, conf)
+
+	return conf, nil
 }
 
 // applyAPIProxy redirects conf to the context's API proxy when one is
@@ -502,6 +737,30 @@ func (c *Context) applyAPIProxy(conf *rest.Config) (*rest.Config, error) {
 
 	conf.Host = apiProxy.URL
 	conf.TLSClientConfig = tlsConf
+
+	proxyURL, err := url.Parse(apiProxy.URL)
+	if err != nil {
+		return nil, err
+	}
+
+	// Client-go suppresses bearer tokens when the original cluster URL is
+	// plain HTTP. Once an HTTPS API proxy replaces that transport, it is safe
+	// and necessary to restore the request-scoped bearer credential.
+	if proxyURL.Scheme == "https" &&
+		c.AuthInfo != nil &&
+		c.AuthInfo.Token != "" &&
+		c.AuthInfo.TokenFile == "" &&
+		c.AuthInfo.ClientCertificate == "" &&
+		len(c.AuthInfo.ClientCertificateData) == 0 &&
+		c.AuthInfo.ClientKey == "" &&
+		len(c.AuthInfo.ClientKeyData) == 0 &&
+		c.AuthInfo.Username == "" &&
+		c.AuthInfo.Password == "" &&
+		c.AuthInfo.AuthProvider == nil &&
+		c.AuthInfo.Exec == nil {
+		conf.BearerToken = c.AuthInfo.Token
+		conf.BearerTokenFile = ""
+	}
 
 	return conf, nil
 }
@@ -582,6 +841,10 @@ func (c *Context) UpstreamURL() (*url.URL, error) {
 // settings from the --oidc-api-proxy flags, kubeconfig contexts from the
 // api-proxy keys of their oidc auth-provider config.
 func (c *Context) APIProxy() (*APIProxySettings, error) {
+	if c.TrustedDynamicAPIProxy != nil {
+		return c.TrustedDynamicAPIProxy, nil
+	}
+
 	if c.OidcConf != nil {
 		return c.OidcConf.APIProxy, nil
 	}
@@ -595,12 +858,131 @@ func (c *Context) APIProxy() (*APIProxySettings, error) {
 
 // RESTConfig returns a rest.Config for the context.
 func (c *Context) RESTConfig() (*rest.Config, error) {
+	if err := c.validateDynamicCredentials(); err != nil {
+		return nil, err
+	}
+
 	clientConfig := c.ClientConfig()
 	if clientConfig == nil {
 		return nil, errors.New("clientConfig is nil")
 	}
 
-	return clientConfig.ClientConfig()
+	config, err := clientConfig.ClientConfig()
+	if err != nil {
+		return nil, err
+	}
+
+	if err := validateDynamicRESTConfig(c.SharedDynamicCluster, config); err != nil {
+		return nil, err
+	}
+
+	applyDynamicTransportPolicy(c, config)
+
+	return config, nil
+}
+
+// applyDynamicTransportPolicy makes config dial only destinations allowed by
+// context's dynamic cluster allowances, and disables proxies so the policy
+// cannot be bypassed. It does nothing unless context is a shared dynamic
+// cluster.
+func applyDynamicTransportPolicy(context *Context, config *rest.Config) {
+	if context == nil || config == nil || !context.SharedDynamicCluster {
+		return
+	}
+
+	config.Dial = networkpolicy.Policy{
+		Allowed: context.DynamicClusterAllowances.Networks,
+		Ports:   context.DynamicClusterAllowances.Ports,
+	}.DialContext
+	// A forward proxy resolves the request target on Headlamp's behalf, so
+	// Dial cannot validate the eventual dynamic destination. Direct dialing
+	// also avoids ambient HTTP(S)_PROXY settings creating a policy bypass.
+	config.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
+}
+
+// useOwnTransport gives the proxy of a KubeConfig context a transport of its
+// own when its client certificate and key are files. The watcher sets that
+// proxy up again whenever it reloads the context, but client-go shares one
+// transport, with its open connections, between configs that name the same
+// certificate files, so the reloaded proxy would keep presenting the old
+// certificate. client-go does not share the transport of a config with a
+// Proxy function, and ProxyFromEnvironment is the one it uses by default.
+// The transport still loads the files itself, so a rotation the watcher does
+// not reload, for example when it failed to start, is picked up as before.
+func useOwnTransport(conf *rest.Config) {
+	if conf.CertFile != "" && conf.KeyFile != "" && conf.Proxy == nil {
+		conf.Proxy = http.ProxyFromEnvironment
+	}
+}
+
+// retainLastClientCertificate keeps the last usable file-backed pair while a
+// rotation has temporarily left the files missing or mismatched. client-go
+// continues reloading the files, so a completed rotation is still picked up
+// independently and existing connections continue to rotate normally.
+func retainLastClientCertificate(conf *rest.Config) {
+	if conf.CertFile == "" || conf.KeyFile == "" {
+		return
+	}
+
+	conf.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		base := rt
+		for {
+			t, ok := base.(*http.Transport)
+			if ok {
+				retainLastClientCertificateForTransport(t, conf.CertFile, conf.KeyFile)
+
+				return rt
+			}
+
+			wrapper, ok := base.(interface {
+				WrappedRoundTripper() http.RoundTripper
+			})
+			if !ok {
+				return rt
+			}
+
+			base = wrapper.WrappedRoundTripper()
+		}
+	})
+}
+
+func retainLastClientCertificateForTransport(t *http.Transport, certFile, keyFile string) {
+	if t.TLSClientConfig == nil || t.TLSClientConfig.GetClientCertificate == nil {
+		return
+	}
+
+	t.TLSClientConfig = t.TLSClientConfig.Clone()
+
+	var (
+		mu   sync.Mutex
+		last *tls.Certificate
+	)
+
+	// Seed this transport before any request. Load the files directly rather
+	// than through client-go's rotating callback, whose background reload can
+	// later fail without retaining its previous pair.
+	if cert, err := tls.LoadX509KeyPair(certFile, keyFile); err == nil {
+		last = &cert
+	}
+
+	t.TLSClientConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		if err == nil {
+			last = &cert
+
+			return last, nil
+		}
+
+		if last != nil {
+			return last, nil
+		}
+
+		return nil, err
+	}
 }
 
 // makeTransportFor creates an HTTP transport configuration with special handling for
@@ -648,8 +1030,22 @@ func makeTransportFor(conf *rest.Config) (http.RoundTripper, error) {
 	return transport.New(cfg)
 }
 
+// maxOIDCCertificateAuthorityFileSize bounds the OIDC CA file named by a
+// kubeconfig's idp-certificate-authority setting.
+const maxOIDCCertificateAuthorityFileSize int64 = 1 << 20
+
+// readOIDCCertificateAuthorityFile bounds an OIDC CA to a regular file so
+// malformed or special files cannot block or consume unbounded memory.
+func readOIDCCertificateAuthorityFile(path string) ([]byte, error) {
+	return ReadBoundedRegularFile(path, maxOIDCCertificateAuthorityFileSize, "OIDC CA")
+}
+
 // OidcConfig returns the oidc config for the context.
 func (c *Context) OidcConfig() (*OidcConfig, error) {
+	if err := c.validateDynamicCredentials(); err != nil {
+		return nil, err
+	}
+
 	if c.OidcConf != nil {
 		return c.OidcConf, nil
 	}
@@ -665,7 +1061,7 @@ func (c *Context) OidcConfig() (*OidcConfig, error) {
 	// Refer: https://kubernetes.io/docs/reference/access-authn-authz/authentication/#using-kubectl.
 	caFilePath, ok := c.AuthInfo.AuthProvider.Config["idp-certificate-authority"]
 	if ok {
-		caFileContents, err := os.ReadFile(caFilePath) //nolint:gosec // CA certificate file path is loaded from kubeconfig
+		caFileContents, err := readOIDCCertificateAuthorityFile(caFilePath)
 		if err != nil {
 			return nil, fmt.Errorf("error reading ca file: %w", err)
 		}
@@ -743,20 +1139,61 @@ func parseAPIProxyConfig(cfg map[string]string) (*APIProxySettings, error) {
 
 // ProxyRequest proxies the given request to the cluster.
 func (c *Context) ProxyRequest(writer http.ResponseWriter, request *http.Request) error {
-	if c.proxy == nil {
-		err := c.SetupProxy()
+	proxyMu.RLock()
+
+	proxy := c.proxy
+
+	proxyMu.RUnlock()
+
+	if proxy == nil {
+		// Build the proxy before taking the lock, as it reads token and cert files and the lock is
+		// shared by every context.
+		built, err := c.buildProxy()
 		if err != nil {
 			return err
 		}
+
+		proxyMu.Lock()
+
+		// Another request may have set the proxy up meanwhile. If so, drop the one built here.
+		if c.proxy == nil {
+			c.proxy = built
+		}
+
+		proxy = c.proxy
+
+		proxyMu.Unlock()
 	}
 
-	c.proxy.ServeHTTP(writer, request)
+	proxy.ServeHTTP(writer, request)
 
 	return nil
 }
 
 // ClientSetWithToken returns a kubernetes clientset for the context.
 func (c *Context) ClientSetWithToken(token string) (*kubernetes.Clientset, error) {
+	return c.clientSetWithToken(token, false)
+}
+
+// ClientSetWithOwnTransport is ClientSetWithToken for a clientset kept per
+// context, such as the response cache's authorization clientsets, which are
+// created again for a reloaded context. Like the proxy, see useOwnTransport,
+// the clientset of a KubeConfig context gets a transport of its own, so after
+// a rotation the new one does not present the old client certificate.
+func (c *Context) ClientSetWithOwnTransport(token string) (*kubernetes.Clientset, error) {
+	return c.clientSetWithToken(token, c.usesPersistedFileTransport())
+}
+
+// usesPersistedFileTransport reports whether c's credentials come from a
+// kubeconfig file the watcher reloads: an operator kubeconfig context, or a
+// desktop dynamic cluster saved to disk.
+func (c *Context) usesPersistedFileTransport() bool {
+	return c != nil &&
+		(c.Source == KubeConfig ||
+			(c.Source == DynamicCluster && !c.Internal && c.KubeConfigPath != ""))
+}
+
+func (c *Context) clientSetWithToken(token string, ownTransport bool) (*kubernetes.Clientset, error) {
 	restConf, err := c.RESTConfig()
 	if err != nil {
 		return nil, err
@@ -765,6 +1202,11 @@ func (c *Context) ClientSetWithToken(token string) (*kubernetes.Clientset, error
 	if token != "" {
 		restConf.BearerToken = token
 		restConf.BearerTokenFile = ""
+	}
+
+	if ownTransport {
+		useOwnTransport(restConf)
+		retainLastClientCertificate(restConf)
 	}
 
 	return kubernetes.NewForConfig(restConf)
@@ -813,7 +1255,7 @@ func (c *Context) setupProxyTransport(proxy *httputil.ReverseProxy) error {
 
 			if resp.StatusCode == http.StatusUnauthorized && strings.HasPrefix(authHeader, "Bearer ") {
 				warnOnce.Do(func() {
-					logger.Log(logger.LevelWarn, map[string]string{"context": c.Name}, nil,
+					logger.Log(logger.LevelWarn, map[string]string{logFieldContext: c.Name}, nil,
 						"API server rejected the forwarded bearer token (401); the token may be "+
 							"expired/invalid, or the API server may not trust the same OIDC issuer "+
 							"and client-id as Headlamp")
@@ -827,6 +1269,11 @@ func (c *Context) setupProxyTransport(proxy *httputil.ReverseProxy) error {
 	restConf, err := c.RESTConfig()
 	if err != nil {
 		return fmt.Errorf("build proxy configuration: %w", err)
+	}
+
+	if c.usesPersistedFileTransport() {
+		useOwnTransport(restConf)
+		retainLastClientCertificate(restConf)
 	}
 
 	roundTripper, err := makeTransportFor(restConf)
@@ -856,17 +1303,45 @@ func (c *Context) setupProxyTransport(proxy *httputil.ReverseProxy) error {
 // user's bearer token is forwarded as-is in the Authorization header by the
 // request handler.
 func (c *Context) SetupProxy() error {
-	c.proxy = nil
+	proxy, err := c.buildProxy()
 
-	URL, err := c.UpstreamURL()
+	proxyMu.Lock()
+	defer proxyMu.Unlock()
+
+	// A failed setup leaves no proxy behind, so a stale one is never used.
+	c.proxy = proxy
+
+	return err
+}
+
+// ValidateTransport builds the connection transport without caching a proxy.
+// Manual dynamic additions use this to reject malformed TLS configuration
+// while leaving the validated proxy to be rebuilt after assigning provenance.
+func (c *Context) ValidateTransport() error {
+	config, err := c.RESTConfig()
 	if err != nil {
 		return err
+	}
+
+	_, err = makeTransportFor(config)
+
+	return err
+}
+
+// buildProxy builds the reverse proxy without storing it, so it can run without holding proxyMu.
+// It returns a nil proxy on error.
+func (c *Context) buildProxy() (*httputil.ReverseProxy, error) {
+	URL, err := c.UpstreamURL()
+	if err != nil {
+		return nil, err
 	}
 
 	proxy := httputil.NewSingleHostReverseProxy(URL)
 
 	if err := c.setupProxyTransport(proxy); err != nil {
-		return err
+		logger.Log(logger.LevelError, map[string]string{logFieldContext: c.Name}, err, "Failed to set up proxy transport")
+
+		return nil, err
 	}
 
 	// Let the transport resend request bodies when the API server closes an
@@ -878,9 +1353,47 @@ func (c *Context) SetupProxy() error {
 
 	proxy.Transport = replayableBodyRoundTripper{base: baseTransport}
 
-	c.proxy = proxy
+	if c.SharedDynamicCluster {
+		modifyResponse := proxy.ModifyResponse
+		proxy.ModifyResponse = func(response *http.Response) error {
+			if modifyResponse != nil {
+				if err := modifyResponse(response); err != nil {
+					return err
+				}
+			}
 
-	return nil
+			response.Header.Set("Content-Security-Policy", "sandbox")
+			response.Header.Set("X-Content-Type-Options", "nosniff")
+			response.Header.Del("Set-Cookie")
+			response.Header.Del("Clear-Site-Data")
+
+			return nil
+		}
+		proxy.ErrorHandler = sharedDynamicProxyErrorHandler(c.Name)
+	}
+
+	return proxy, nil
+}
+
+// sharedDynamicProxyErrorHandler returns a reverse-proxy error handler for a
+// shared dynamic context. A destination-policy denial is reported as 403 with
+// an explanation rather than as an unreachable upstream; any other proxy
+// error keeps the default 502 response. contextName labels the logged error.
+func sharedDynamicProxyErrorHandler(contextName string) func(http.ResponseWriter, *http.Request, error) {
+	return func(w http.ResponseWriter, _ *http.Request, err error) {
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+
+		if errors.Is(err, networkpolicy.ErrDestinationDenied) {
+			http.Error(w, "dynamic cluster destination is not allowed", http.StatusForbidden)
+
+			return
+		}
+
+		logger.Log(logger.LevelError, map[string]string{logFieldContext: contextName}, err,
+			"proxying dynamic cluster request")
+		w.WriteHeader(http.StatusBadGateway)
+	}
 }
 
 // AuthType returns the authentication type for the context.
@@ -896,6 +1409,7 @@ func (c *Context) AuthType() string {
 type ContextLoadError struct {
 	ContextName string
 	Error       error
+	Context     *Context
 }
 
 // LoadContextsFromFile loads contexts from a kubeconfig file.
@@ -908,6 +1422,12 @@ func LoadContextsFromFile(kubeConfigPath string, source int) ([]Context, []Conte
 		return nil, nil, fmt.Errorf("error reading kubeconfig file: %w", err)
 	}
 
+	return loadContextsFromFileData(data, kubeConfigPath, source)
+}
+
+// loadContextsFromFileData loads the contexts of the kubeconfig file at
+// kubeConfigPath from its contents, data, as LoadContextsFromFile does.
+func loadContextsFromFileData(data []byte, kubeConfigPath string, source int) ([]Context, []ContextLoadError, error) {
 	skipProxySetup := source != KubeConfig
 
 	contexts, contextErrors, err := loadContextsFromData(data, source, skipProxySetup, kubeConfigPath)
@@ -993,9 +1513,11 @@ func loadContextsFromData(
 	for _, rawContext := range rawContexts {
 		context, err := processContext(rawContext, kubeconfig, source, skipProxySetup, kubeConfigPath)
 		if err != nil {
+			failedContext := context.Copy()
 			contextErrors = append(contextErrors, ContextLoadError{
 				ContextName: context.Name,
 				Error:       err,
+				Context:     failedContext,
 			})
 
 			// Do not include any contexts with errors, else they may be
@@ -1077,9 +1599,9 @@ func processContext(
 		errs = append(errs, err)
 	}
 
-	// Eagerly set context.Name so all error paths return a ContextLoadError
-	// with the correct ContextName, even if later steps fail.
-	context.Name = contextName
+	// Preserve naming metadata before validation, because client-go rejects
+	// invalid encoded credentials before it can produce an api.Context.
+	context = rawContextDefinition(contextName, contextMap, source, kubeConfigPath)
 
 	// Extract cluster and user names
 	clusterName, userName, err := extractClusterAndUserNames(contextMap, contextName)
@@ -1097,10 +1619,7 @@ func processContext(
 	singleConfig, err := createAndValidateConfig(contextName, contextMap, cluster, user, kubeconfig)
 	if err != nil {
 		errs = append(errs, err)
-		context = Context{
-			Name:  contextName,
-			Error: err.Error(),
-		}
+		context.Error = err.Error()
 
 		return context, errors.Join(errs...)
 	}
@@ -1110,10 +1629,7 @@ func processContext(
 			ContextName: contextName,
 			Reason:      err.Error(),
 		})
-		context = Context{
-			Name:  contextName,
-			Error: err.Error(),
-		}
+		context.Error = err.Error()
 
 		return context, errors.Join(errs...)
 	}
@@ -1122,14 +1638,93 @@ func processContext(
 	context, err = convertToContext(contextName, singleConfig, source, skipProxySetup)
 	if err != nil {
 		errs = append(errs, err)
-		// convertToContext returns Context{} on error, losing the context name.
-		// Restore it so callers always receive a populated ContextLoadError.ContextName.
-		if context.Name == "" {
-			context.Name = contextName
-		}
+		context = failedContextDefinition(contextName, singleConfig, source, kubeConfigPath)
 	}
 
 	return context, errors.Join(errs...)
+}
+
+func rawContextDefinition(contextName string, raw map[interface{}]interface{}, source int, path string) Context {
+	context := Context{
+		Name:                  MakeDNSFriendly(contextName),
+		KubeConfigPath:        path,
+		KubeConfigContextName: contextName,
+		Source:                source,
+	}
+
+	rawData, ok := raw["context"]
+	if !ok {
+		return context
+	}
+
+	contextData, ok := rawData.(map[interface{}]interface{})
+	if !ok {
+		return context
+	}
+
+	kubeContext := &api.Context{}
+	if extensions, ok := contextData["extensions"].([]interface{}); ok {
+		kubeContext.Extensions = make(map[string]k8sruntime.Object, len(extensions))
+		for _, item := range extensions {
+			extension, ok := item.(map[interface{}]interface{})
+			if !ok {
+				continue
+			}
+
+			name, _ := extension["name"].(string)
+
+			value, ok := extension["extension"]
+			if name == "" || !ok {
+				continue
+			}
+
+			encoded, err := json.Marshal(yamlValueToJSON(value))
+			if err == nil {
+				kubeContext.Extensions[name] = &k8sruntime.Unknown{Raw: encoded}
+			}
+		}
+	}
+
+	context.KubeContext = kubeContext
+
+	return context
+}
+
+func yamlValueToJSON(value interface{}) interface{} {
+	switch typed := value.(type) {
+	case map[interface{}]interface{}:
+		result := make(map[string]interface{}, len(typed))
+		for key, child := range typed {
+			result[fmt.Sprint(key)] = yamlValueToJSON(child)
+		}
+
+		return result
+	case []interface{}:
+		result := make([]interface{}, len(typed))
+		for i, child := range typed {
+			result[i] = yamlValueToJSON(child)
+		}
+
+		return result
+	default:
+		return typed
+	}
+}
+
+// failedContextDefinition preserves the raw definition, especially extensions
+// that determine its store name, so reconciliation counts failed contexts.
+func failedContextDefinition(contextName string, config *api.Config, source int, path string) Context {
+	context := Context{
+		Name:                  MakeDNSFriendly(contextName),
+		KubeConfigPath:        path,
+		KubeConfigContextName: contextName,
+		Source:                source,
+	}
+	if raw := config.Contexts[contextName]; raw != nil {
+		context.KubeContext = raw.DeepCopy()
+	}
+
+	return context
 }
 
 // resolveKubeconfigPaths makes relative certificate and key paths absolute using
@@ -1511,6 +2106,10 @@ func convertToContext(contextName string, clientConfig *api.Config, source int, 
 		Source:                source,
 	}
 
+	if err := newContext.validateDynamicCredentials(); err != nil {
+		return newContext, err
+	}
+
 	if _, err := newContext.APIProxy(); err != nil {
 		return Context{}, ContextError{ContextName: contextName, Reason: fmt.Sprintf("invalid api-proxy config: %v", err)}
 	}
@@ -1801,6 +2400,16 @@ func SkipKubeContextInCommaSeparatedString(blackKubeContextNameStr string) shoul
 func LoadAndStoreKubeConfigs(kubeConfigStore ContextStore, kubeConfigs string, source int,
 	ignoreFunc shouldBeSkippedFunc,
 ) error {
+	return withKubeConfigLocks(kubeConfigs, func() error {
+		return loadAndStoreKubeConfigs(kubeConfigStore, kubeConfigs, source, ignoreFunc)
+	})
+}
+
+// loadAndStoreKubeConfigs is LoadAndStoreKubeConfigs for callers already
+// holding the locks for kubeConfigs.
+func loadAndStoreKubeConfigs(kubeConfigStore ContextStore, kubeConfigs string, source int,
+	ignoreFunc shouldBeSkippedFunc,
+) error {
 	var errs []error
 
 	kubeConfigContexts, contextErrors, err := LoadContextsFromMultipleFiles(kubeConfigs, source)
@@ -1814,6 +2423,8 @@ func LoadAndStoreKubeConfigs(kubeConfigStore ContextStore, kubeConfigs string, s
 		_ignoreFunc = AllowAllKubeContext
 	}
 
+	dynamicContexts := []*Context{}
+
 	for _, kubeConfigContext := range kubeConfigContexts {
 		if _ignoreFunc(kubeConfigContext) {
 			continue
@@ -1821,9 +2432,24 @@ func LoadAndStoreKubeConfigs(kubeConfigStore ContextStore, kubeConfigs string, s
 
 		kubeConfigContext := kubeConfigContext
 
+		if source == DynamicCluster {
+			dynamicContexts = append(dynamicContexts, &kubeConfigContext)
+			continue
+		}
+
 		err := kubeConfigStore.AddContext(&kubeConfigContext)
 		if err != nil {
 			errs = append(errs, err)
+		}
+	}
+
+	if source == DynamicCluster {
+		for _, dynamicContext := range dynamicContexts {
+			if err := kubeConfigStore.AddContextsIfAbsent(
+				[]*Context{dynamicContext},
+			); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 

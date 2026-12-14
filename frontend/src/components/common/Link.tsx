@@ -105,7 +105,9 @@ function KubeObjectLink(props: {
           name,
         });
         // prepopulate the query cache with existing object
-        client.setQueryData(key, kubeObject);
+        if (kubeObject._class().kind !== 'Secret' || !('dataCount' in kubeObject.jsonData)) {
+          client.setQueryData(key, kubeObject);
+        }
         // and invalidate it (mark as stale)
         // so that the latest version will be downloaded in the background
         client.invalidateQueries({ queryKey: key });
@@ -221,12 +223,16 @@ export default function Link(props: React.PropsWithChildren<LinkProps | LinkObje
               : { kind, metadata: { name, namespace }, cluster };
 
           Activity.launch({
-            id:
-              'details' +
-              selectedResource.kind +
-              ' ' +
-              selectedResource.metadata.name +
+            // Resources with the same name can live in other namespaces, and all custom
+            // resources share one kind, so both are part of the drawer id.
+            id: [
+              'details',
+              selectedResource.kind,
+              selectedResource.customResourceDefinition,
               selectedResource.cluster,
+              selectedResource.metadata.namespace,
+              selectedResource.metadata.name,
+            ].join('/'),
             kind: 'details',
             title: selectedResource.kind + ' ' + selectedResource.metadata.name,
             hideTitleInHeader: true,

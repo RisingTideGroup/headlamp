@@ -180,7 +180,7 @@ func TestSharedCacheChecksExactResourceForEachUser(t *testing.T) {
 	for _, source := range []int{kubeconfig.KubeConfig, kubeconfig.ClusterInventory, kubeconfig.DiscoveredCluster} {
 		t.Run(fmt.Sprint(source), func(t *testing.T) {
 			a := newCacheAuthorizationAPI(t)
-			_, router := cacheConnectionRouter(t, cacheConnectionContext(t, a.server, source))
+			cfg, router := cacheConnectionRouter(t, cacheConnectionContext(t, a.server, source))
 			sensitivePath := "/api/v1/namespaces/team/secrets/shared"
 			pod := "/api/v1/namespaces/team/pods/shared"
 
@@ -200,11 +200,18 @@ func TestSharedCacheChecksExactResourceForEachUser(t *testing.T) {
 			denied := cacheResourceRequest(t, router, sensitivePath, "reader", "", "")
 			require.Equal(t, http.StatusForbidden, denied.Code)
 			require.NotContains(t, denied.Body.String(), "sensitive-value")
+
 			a.revoked.Store(true)
+			beforeGets, beforeReviews, beforeWatches := gets, a.reviews.Load(), watches
+
+			cfg.ClientsetCache.ExpireSSARForTesting()
 
 			denied = cacheResourceRequest(t, router, pod, "reader", "", "")
 			require.Equal(t, http.StatusForbidden, denied.Code)
 			require.NotContains(t, denied.Body.String(), `"kind":"Pod"`)
+			require.Equal(t, beforeGets, a.gets.Load())
+			require.Equal(t, beforeReviews+1, a.reviews.Load())
+			require.Equal(t, beforeWatches, a.watches.Load())
 		})
 	}
 }
@@ -280,7 +287,7 @@ func TestCacheAuthorizationWithInClusterTokenFile(t *testing.T) {
 	router.ServeHTTP(response, request)
 	require.Equal(t, http.StatusForbidden, response.Code)
 	require.NotContains(t, response.Body.String(), "sensitive-value")
-	require.Equal(t, reviews+2, a.reviews.Load())
+	require.Equal(t, reviews+1, a.reviews.Load())
 }
 
 func TestCacheFallsBackWhenAuthorizationOrWatchIsUnavailable(t *testing.T) {
@@ -299,6 +306,8 @@ func TestCacheFallsBackWhenAuthorizationOrWatchIsUnavailable(t *testing.T) {
 	a.watchDenied.Store(false)
 	requireCachedResource(t, router, path, "admin", "")
 	a.reviewError.Store(true)
+	cfg.ClientsetCache.ExpireSSARForTesting()
+
 	before := a.gets.Load()
 	response := cacheResourceRequest(t, router, path, "reader", "", "")
 	require.Equal(t, http.StatusOK, response.Code)

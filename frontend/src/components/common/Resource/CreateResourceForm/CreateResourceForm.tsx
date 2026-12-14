@@ -183,7 +183,8 @@ function isFieldValid(field: FormField, value: any, resource: Record<string, any
             p.port >= 1 &&
             p.port <= 65535 &&
             isValidTargetPort(p.targetPort)
-        )
+        ) &&
+        value.every((_p: unknown, index: number) => !servicePortNameProblem(value, index))
       );
     case 'boolean':
       return true;
@@ -644,6 +645,27 @@ function isValidTargetPort(targetPort: unknown): boolean {
   );
 }
 
+/** Kubernetes lets a Service with one port leave its name out, but once there is more than one
+ *  port, every port needs a name and the names have to be different. Returns what is wrong with
+ *  the name of the port at `index`, or undefined when it is fine. */
+function servicePortNameProblem(
+  ports: readonly unknown[],
+  index: number
+): 'missing' | 'duplicate' | undefined {
+  if (ports.length < 2) {
+    return undefined;
+  }
+  const nameOf = (port: unknown) => {
+    const name = port && typeof port === 'object' ? (port as { name?: unknown }).name : undefined;
+    return typeof name === 'string' ? name : '';
+  };
+  const name = nameOf(ports[index]);
+  if (name.trim() === '') {
+    return 'missing';
+  }
+  return ports.some((port, i) => i !== index && nameOf(port) === name) ? 'duplicate' : undefined;
+}
+
 /** Editor for a Service's `spec.ports` array. Renders one row per port with
  *  name / port / targetPort / nodePort / protocol inputs plus add/remove
  *  controls. `targetPort` accepts either an integer or a string (named
@@ -707,6 +729,17 @@ export function ServicePortsTextField(props: ServicePortsTextFieldProps) {
     onChange(ports.filter((_port, portIndex) => portIndex !== index));
   }
 
+  function portNameHelperText(index: number) {
+    switch (servicePortNameProblem(ports, index)) {
+      case 'missing':
+        return t('translation|Name is required when there is more than one port');
+      case 'duplicate':
+        return t('translation|Port names must be unique');
+      default:
+        return undefined;
+    }
+  }
+
   return (
     <Box>
       {ports.map((port, index) => (
@@ -727,6 +760,8 @@ export function ServicePortsTextField(props: ServicePortsTextFieldProps) {
             label={t('translation|Name')}
             value={port?.name ?? ''}
             onChange={event => updatePort(index, 'name', event.target.value)}
+            error={servicePortNameProblem(ports, index) !== undefined}
+            helperText={portNameHelperText(index)}
           />
           <FormTextField
             label={t('translation|Port')}
@@ -793,10 +828,28 @@ export interface LabelTextFieldProps {
   required?: boolean;
   /** Optional helper text shown via an info-icon tooltip next to the label. */
   helperText?: string;
+  /**
+   * Called with the editor rows whenever they change. Unlike `onChange`, rows with an
+   * empty or duplicate key are included, so callers can validate them.
+   */
+  onRowsChange?: (rows: LabelRow[]) => void;
+  /** Use Headlamp tag terminology instead of Kubernetes label terminology. */
+  terminology?: 'label' | 'tag';
+  /** Disable all editing controls. */
+  disabled?: boolean;
 }
 
 export function LabelTextField(props: LabelTextFieldProps) {
-  const { value, onChange, label, required, helperText } = props;
+  const {
+    value,
+    onChange,
+    label,
+    required,
+    helperText,
+    onRowsChange,
+    terminology = 'label',
+    disabled = false,
+  } = props;
   const { t } = useTranslation(['translation']);
   const groupLabelId = useId('label-group-');
 
@@ -814,7 +867,14 @@ export function LabelTextField(props: LabelTextFieldProps) {
     }
   }, [value]);
 
+  React.useEffect(() => {
+    onRowsChange?.(rows);
+  }, [rows, onRowsChange]);
+
   function commit(next: LabelRow[]) {
+    if (disabled) {
+      return;
+    }
     setRows(next);
     const map = labelRowsToMap(next);
     lastEmittedRef.current = map;
@@ -823,11 +883,12 @@ export function LabelTextField(props: LabelTextFieldProps) {
 
   function addLabel() {
     const used = new Set(rows.map(r => r.key));
-    let nextKey = 'new-label';
+    const keyPrefix = terminology === 'tag' ? 'new-tag' : 'new-label';
+    let nextKey = keyPrefix;
     let idx = 1;
     while (used.has(nextKey)) {
       idx += 1;
-      nextKey = `new-label-${idx}`;
+      nextKey = `${keyPrefix}-${idx}`;
     }
     commit([...rows, { id: nextLabelRowId(), key: nextKey, value: '' }]);
   }
@@ -857,24 +918,35 @@ export function LabelTextField(props: LabelTextFieldProps) {
       {rows.map(r => (
         <Box key={r.id} sx={{ display: 'flex', gap: 1, alignItems: 'center', mt: 2, mb: 2 }}>
           <FormTextField
+            disabled={disabled}
             label={t('translation|Key')}
             value={r.key}
             onChange={e => handleKeyEdit(r.id, e.target.value)}
-            inputProps={{ 'aria-label': t('translation|Label key') }}
+            inputProps={{
+              'aria-label':
+                terminology === 'tag' ? t('translation|Tag key') : t('translation|Label key'),
+            }}
           />
           <FormTextField
+            disabled={disabled}
             label={t('translation|Value')}
             value={r.value}
             onChange={e => handleValueEdit(r.id, e.target.value)}
-            inputProps={{ 'aria-label': t('translation|Label value') }}
+            inputProps={{
+              'aria-label':
+                terminology === 'tag' ? t('translation|Tag value') : t('translation|Label value'),
+            }}
           />
           <IconButton
+            disabled={disabled}
             onClick={() => handleDelete(r.id)}
             color="default"
             size="small"
-            aria-label={t('translation|Remove label {{ label }}', {
-              label: `${r.key}=${r.value}`,
-            })}
+            aria-label={
+              terminology === 'tag'
+                ? t('translation|Remove tag {{ tag }}', { tag: `${r.key}=${r.value}` })
+                : t('translation|Remove label {{ label }}', { label: `${r.key}=${r.value}` })
+            }
           >
             <Icon icon="mdi:close-circle" width={24} height={24} />
           </IconButton>
@@ -882,14 +954,15 @@ export function LabelTextField(props: LabelTextFieldProps) {
       ))}
       <Box sx={{ mt: 2 }}>
         <Button
+          disabled={disabled}
           onClick={addLabel}
           color="primary"
           size="small"
-          aria-label={t('translation|Add label')}
+          aria-label={terminology === 'tag' ? t('translation|Add tag') : t('translation|Add label')}
         >
           <Icon icon="mdi:plus-circle" width={24} height={24} />
           <Typography variant="body2" sx={{ ml: 0.5 }}>
-            {t('translation|New Label')}
+            {terminology === 'tag' ? t('translation|New Tag') : t('translation|New Label')}
           </Typography>
         </Button>
       </Box>
