@@ -5,7 +5,7 @@ ARG IMAGE_BASE=default-image-base
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS default-image-base
 FROM ${IMAGE_BASE} AS image-base
 
-FROM --platform=${BUILDPLATFORM} golang:1.26.11@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62 AS backend-build
+FROM --platform=${BUILDPLATFORM} golang:1.26.12@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f AS backend-build
 WORKDIR /headlamp
 
 ARG TARGETOS
@@ -78,9 +78,8 @@ RUN ./fetch-plugins.sh /plugins/
 
 FROM image-base AS final
 
-# Apply the base image's pending security updates (Alpine publishes fixed
-# packages before a new base tag): e.g. alpine:3.24.4 ships OpenSSL 3.5.9-r0
-# and zlib 1.3.2-r1 with MEDIUM advisories fixed in 3.5.9-r1 and 1.4-r0.
+# Apply the base image's pending security updates: Alpine publishes fixed
+# packages before it publishes a new base tag, so a pinned base falls behind.
 RUN if command -v apk > /dev/null; then apk upgrade --no-cache; fi
 
 # Create the non-root user
