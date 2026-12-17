@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"flag"
@@ -25,22 +26,33 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/knadh/koanf"
 	"github.com/knadh/koanf/providers/basicflag"
 	"github.com/knadh/koanf/providers/env"
 	"github.com/kubernetes-sigs/headlamp/backend/pkg/clusterdiscovery"
 	"github.com/kubernetes-sigs/headlamp/backend/pkg/logger"
+	"github.com/kubernetes-sigs/headlamp/backend/pkg/networkpolicy"
 	"github.com/kubernetes-sigs/headlamp/backend/pkg/spa"
+	"golang.org/x/time/rate"
 	"k8s.io/apimachinery/pkg/labels"
 )
 
 const (
-	defaultPort       = 4466
-	defaultSessionTTL = 86400 // 24 hours in seconds
-	osWindows         = "windows"
+	defaultPort               = 4466
+	defaultSessionTTL         = 86400 // 24 hours in seconds
+	defaultCacheMaxClientsets = 256
+	maxPort                   = 65535
+	osWindows                 = "windows"
+)
+
+const (
+	DefaultCacheMaxClientsets = defaultCacheMaxClientsets
 )
 
 const (
@@ -50,6 +62,8 @@ const (
 	DefaultMeUserInfoURL  = ""
 )
 
+// Config holds the backend settings parsed from flags, environment variables
+// and configuration files.
 type Config struct {
 	Version              bool   `koanf:"version"`
 	AppName              string `koanf:"app-name"`
@@ -61,27 +75,31 @@ type Config struct {
 	// NoBrowser disables automatically opening the default browser when running
 	// a locally embedded Headlamp binary (non in-cluster with spa.UseEmbeddedFiles == true).
 	// It has no effect in in-cluster mode or when running without embedded frontend.
-	NoBrowser              bool   `koanf:"no-browser"`
-	CacheEnabled           bool   `koanf:"cache-enabled"`
-	EnableHelm             bool   `koanf:"enable-helm"`
-	EnableDynamicClusters  bool   `koanf:"enable-dynamic-clusters"`
-	AllowKubeconfigChanges bool   `koanf:"allow-kubeconfig-changes"`
-	ListenAddr             string `koanf:"listen-addr"`
-	WatchPluginsChanges    bool   `koanf:"watch-plugins-changes"`
-	Port                   uint   `koanf:"port"`
-	KubeConfigPath         string `koanf:"kubeconfig"`
-	KubeConfigDir          string `koanf:"kubeconfig-dir"`
-	SkippedKubeContexts    string `koanf:"skipped-kube-contexts"`
-	StaticDir              string `koanf:"html-static-dir"`
-	PluginsDir             string `koanf:"plugins-dir"`
-	UserPluginsDir         string `koanf:"user-plugins-dir"`
-	BaseURL                string `koanf:"base-url"`
-	SessionTTL             int    `koanf:"session-ttl"`
-	PodDebugImage          string `koanf:"pod-debug-image"`
-	NodeShellImage         string `koanf:"node-shell-image"`
-	NodeShellNamespace     string `koanf:"node-shell-namespace"`
-	ProxyURLs              string `koanf:"proxy-urls"`
-	BackstageOrigin        string `koanf:"backstage-origin"`
+	NoBrowser                     bool   `koanf:"no-browser"`
+	CacheEnabled                  bool   `koanf:"cache-enabled"`
+	CacheMaxClientsets            int    `koanf:"cache-max-clientsets"`
+	CacheMaxClientsetsExplicit    bool   `koanf:"-"`
+	EnableHelm                    bool   `koanf:"enable-helm"`
+	EnableDynamicClusters         bool   `koanf:"enable-dynamic-clusters"`
+	DynamicClusterAllowedNetworks string `koanf:"dynamic-cluster-allowed-networks"` // Non-public CIDRs/IPs to allow.
+	DynamicClusterAllowedPorts    string `koanf:"dynamic-cluster-allowed-ports"`    // Ports allowed beyond 443/6443.
+	AllowKubeconfigChanges        bool   `koanf:"allow-kubeconfig-changes"`
+	ListenAddr                    string `koanf:"listen-addr"`
+	WatchPluginsChanges           bool   `koanf:"watch-plugins-changes"`
+	Port                          uint   `koanf:"port"`
+	KubeConfigPath                string `koanf:"kubeconfig"`
+	KubeConfigDir                 string `koanf:"kubeconfig-dir"`
+	SkippedKubeContexts           string `koanf:"skipped-kube-contexts"`
+	StaticDir                     string `koanf:"html-static-dir"`
+	PluginsDir                    string `koanf:"plugins-dir"`
+	UserPluginsDir                string `koanf:"user-plugins-dir"`
+	BaseURL                       string `koanf:"base-url"`
+	SessionTTL                    int    `koanf:"session-ttl"`
+	PodDebugImage                 string `koanf:"pod-debug-image"`
+	NodeShellImage                string `koanf:"node-shell-image"`
+	NodeShellNamespace            string `koanf:"node-shell-namespace"`
+	ProxyURLs                     string `koanf:"proxy-urls"`
+	BackstageOrigin               string `koanf:"backstage-origin"`
 
 	ClusterInventoryProviderFile string `koanf:"cluster-inventory-provider-file"`
 
@@ -114,7 +132,17 @@ type Config struct {
 	ProxyAuthTokenHeader         string `koanf:"proxy-auth-token-header"`
 	UnsafeUseServiceAccountToken bool   `koanf:"unsafe-use-service-account-token"`
 	ServiceAccountTokenPath      string `koanf:"service-account-token-path"`
+	EnableNamespaceDiscovery     bool   `koanf:"enable-namespace-discovery"`
 	OidcAutoLogin                bool   `koanf:"oidc-auto-login"`
+
+	// Limits of one namespace discovery run (see addNamespaceDiscoveryFlags).
+	NamespaceDiscoveryQPS     float64       `koanf:"namespace-discovery-qps"`
+	NamespaceDiscoveryTimeout time.Duration `koanf:"namespace-discovery-timeout"`
+
+	// Limits on failed Helm repository index fetches (see addHelmFlags).
+	HelmRepositoryFailureRate  string        `koanf:"helm-repository-failure-rate"`
+	HelmRepositoryFailureBurst int           `koanf:"helm-repository-failure-burst"`
+	HelmRepositoryFailureDelay time.Duration `koanf:"helm-repository-failure-delay"`
 
 	// OidcAPIProxy is the URL of an external Kubernetes API proxy through
 	// which all Kubernetes API requests are routed instead of the
@@ -212,7 +240,15 @@ func (c *Config) validateAPIProxy() error {
 	return nil
 }
 
+// Validate checks option values and their combinations, including the dynamic
+// cluster network and port allowances, and returns the first problem found.
+//
+//nolint:funlen // Validation intentionally reports each incompatible option in declaration order.
 func (c *Config) Validate() error {
+	if err := c.validateOptionValues(); err != nil {
+		return err
+	}
+
 	if err := c.validateAppName(); err != nil {
 		return err
 	}
@@ -232,13 +268,14 @@ func (c *Config) Validate() error {
 		return errors.New("base-url needs to start with a '/' or be empty")
 	}
 
-	if c.SessionTTL <= 0 {
-		return errors.New("session-ttl cannot be negative or equal to zero")
+	if err := c.validateTTLAndCache(); err != nil {
+		return err
 	}
 
-	const oneYearInSeconds = 31536000
-	if c.SessionTTL > oneYearInSeconds {
-		return errors.New("session-ttl cannot be greater than 1 year")
+	if c.EnableHelm {
+		if err := c.validateHelmRepositoryFailureLimits(); err != nil {
+			return err
+		}
 	}
 
 	if c.TracingEnabled != nil && *c.TracingEnabled {
@@ -264,6 +301,32 @@ func (c *Config) Validate() error {
 
 	if err := c.validateDiscoverySources(); err != nil {
 		return err
+	}
+
+	if _, err := networkpolicy.ParseAllowedNetworks(c.DynamicClusterAllowedNetworks); err != nil {
+		return fmt.Errorf("dynamic-cluster-allowed-networks: %w", err)
+	}
+
+	if _, err := networkpolicy.ParseAllowedPorts(c.DynamicClusterAllowedPorts); err != nil {
+		return fmt.Errorf("dynamic-cluster-allowed-ports: %w", err)
+	}
+
+	return nil
+}
+
+// validateTTLAndCache ensures session-ttl and cache-max-clientsets are within valid bounds.
+func (c *Config) validateTTLAndCache() error {
+	if c.SessionTTL <= 0 {
+		return errors.New("session-ttl cannot be negative or equal to zero")
+	}
+
+	const oneYearInSeconds = 31536000
+	if c.SessionTTL > oneYearInSeconds {
+		return errors.New("session-ttl cannot be greater than 1 year")
+	}
+
+	if c.CacheMaxClientsets <= 0 {
+		return errors.New("cache-max-clientsets cannot be negative or equal to zero")
 	}
 
 	return nil
@@ -356,9 +419,92 @@ func (c *Config) validateServiceAccountTokenFlags() error {
 			"flags are only meant to be used with --in-cluster")
 	}
 
+	if c.EnableNamespaceDiscovery && !c.InCluster {
+		return errors.New("--enable-namespace-discovery is only meant to be used with --in-cluster")
+	}
+
+	if c.EnableNamespaceDiscovery && (c.NamespaceDiscoveryQPS <= 0 || c.NamespaceDiscoveryTimeout <= 0) {
+		return errors.New("--namespace-discovery-qps and --namespace-discovery-timeout must be greater than zero")
+	}
+
 	if c.ServiceAccountTokenPath != "" && !c.UnsafeUseServiceAccountToken {
 		return errors.New("--service-account-token-path requires " +
 			"--unsafe-use-service-account-token to be enabled")
+	}
+
+	return nil
+}
+
+// validateHelmRepositoryFailureLimits checks the failed Helm repository fetch
+// rate, burst and minimum response time.
+func (c *Config) validateHelmRepositoryFailureLimits() error {
+	if _, err := ParseHelmRepositoryFailureRate(c.HelmRepositoryFailureRate); err != nil {
+		return err
+	}
+
+	if c.HelmRepositoryFailureBurst < 1 {
+		return errors.New("helm-repository-failure-burst must be at least 1")
+	}
+
+	if c.HelmRepositoryFailureDelay < 0 || c.HelmRepositoryFailureDelay > maxHelmRepositoryFailureDelay {
+		return fmt.Errorf("helm-repository-failure-delay must be between 0 and %s", maxHelmRepositoryFailureDelay)
+	}
+
+	return nil
+}
+
+// ParseHelmRepositoryFailureRate parses a rate written as N/s, N/m or N/h,
+// with N greater than zero.
+func ParseHelmRepositoryFailureRate(value string) (rate.Limit, error) {
+	invalid := errors.New("helm-repository-failure-rate must be N/s, N/m or N/h with N greater than zero")
+
+	match := helmRepositoryFailureRatePattern.FindStringSubmatch(value)
+	if match == nil {
+		return 0, invalid
+	}
+
+	count, err := strconv.Atoi(match[1])
+	if err != nil || count < 1 {
+		return 0, invalid
+	}
+
+	period := map[string]time.Duration{"s": time.Second, "m": time.Minute, "h": time.Hour}[match[2]]
+
+	return rate.Limit(float64(count) / period.Seconds()), nil
+}
+
+func (c *Config) validateOptionValues() error {
+	if c.Port == 0 || c.Port > maxPort {
+		return fmt.Errorf("port must be between 1 and %d", maxPort)
+	}
+
+	if !isValidLogLevel(c.LogLevel) {
+		return errors.New("log-level must be one of debug, info, warn, or error")
+	}
+
+	return validateTLSPaths(c.TLSCertPath, c.TLSKeyPath)
+}
+
+func isValidLogLevel(logLevel string) bool {
+	switch strings.ToLower(strings.TrimSpace(logLevel)) {
+	case "", "debug", "info", "warn", "error":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateTLSPaths(certPath, keyPath string) error {
+	if certPath == "" && keyPath == "" {
+		return nil
+	}
+
+	if certPath == "" || keyPath == "" {
+		return errors.New("tls-cert-path and tls-key-path must be configured together")
+	}
+
+	if _, err := tls.LoadX509KeyPair(certPath, keyPath); err != nil {
+		return fmt.Errorf("invalid tls certificate or key path: %w", err)
 	}
 
 	return nil
@@ -403,6 +549,16 @@ func recordExplicitFlags(f *flag.FlagSet) map[string]bool {
 	})
 
 	return explicitFlags
+}
+
+func hasWatchPluginsChangesEnv() bool {
+	_, ok := os.LookupEnv("HEADLAMP_CONFIG_WATCH_PLUGINS_CHANGES")
+	return ok
+}
+
+func isCacheMaxClientsetsExplicit(explicitFlags map[string]bool) bool {
+	_, envSet := os.LookupEnv("HEADLAMP_CONFIG_CACHE_MAX_CLIENTSETS")
+	return explicitFlags["cache-max-clientsets"] || envSet
 }
 
 // loadConfigFromEnv loads config values from environment variables into koanf.
@@ -549,11 +705,11 @@ func ParseWithAppNameDefault(args []string, appName string) (*Config, error) {
 	explicitFlags := recordExplicitFlags(f)
 
 	// 4. Load config from environment variables.
-	_, watchPluginsChangesEnvSet := os.LookupEnv("HEADLAMP_CONFIG_WATCH_PLUGINS_CHANGES")
-
 	if err := loadConfigFromEnv(k); err != nil {
 		return nil, err
 	}
+
+	watchPluginsChangesEnvSet := hasWatchPluginsChangesEnv()
 
 	// 5. Reload explicitly-set flags to override env values.
 	if err := reloadExplicitFlags(k, f, explicitFlags); err != nil {
@@ -564,6 +720,8 @@ func ParseWithAppNameDefault(args []string, appName string) (*Config, error) {
 	if err := unmarshalConfig(k, &config); err != nil {
 		return nil, err
 	}
+
+	config.CacheMaxClientsetsExplicit = isCacheMaxClientsetsExplicit(explicitFlags)
 
 	config.loadDiscoverySettings(k)
 
@@ -682,14 +840,25 @@ func flagset(appName string) *flag.FlagSet {
 	f := flag.NewFlagSet("config", flag.ContinueOnError)
 
 	addGeneralFlags(f, appName)
+	addCacheFlags(f)
 	addOIDCFlags(f)
 	addProxyAuthFlags(f)
 	addTelemetryFlags(f)
 	addTLSFlags(f)
+	addNamespaceDiscoveryFlags(f)
+	addHelmFlags(f)
 
 	return f
 }
 
+func addCacheFlags(f *flag.FlagSet) {
+	f.Bool("cache-enabled", false, "K8s cache in backend")
+	f.Int("cache-max-clientsets", defaultCacheMaxClientsets,
+		"Maximum number of Kubernetes clientsets to keep in the authorization cache")
+}
+
+// addGeneralFlags registers the general server flags on f, using appName as
+// the default application name.
 func addGeneralFlags(f *flag.FlagSet, appName string) {
 	f.Bool("version", false, "Print version information and exit")
 	f.String(
@@ -703,11 +872,15 @@ func addGeneralFlags(f *flag.FlagSet, appName string) {
 			"If unset, it is derived from the kube-system/kubeadm-config ConfigMap (treating \"kubernetes\" as unset), "+
 			"falling back to \"main\"")
 	f.Bool("dev", false, "Allow connections from other origins")
-	f.Bool("cache-enabled", false, "K8s cache in backend")
 	f.Bool("no-browser", false, "Disable automatically opening the browser when using embedded frontend")
 	f.Bool("insecure-ssl", false, "Accept/Ignore all server SSL certificates")
 	f.String("log-level", "info", "Set backend log verbosity. Options: debug, info (default), warn, error")
 	f.Bool("enable-dynamic-clusters", false, "Enable dynamic clusters, which stores stateless clusters in the frontend.")
+	f.String("dynamic-cluster-allowed-networks", "",
+		"Comma-separated CIDRs or IPs that dynamic cluster upstreams may resolve to in addition to public IPs")
+	f.String("dynamic-cluster-allowed-ports", "",
+		"Comma-separated ports or ranges (e.g. 8443,30000-32767) dynamic cluster upstreams may use "+
+			"in addition to 443 and 6443")
 	f.Bool("allow-kubeconfig-changes", false,
 		"Allow Headlamp to make changes to the known kubeconfigs when needed. "+
 			"E.g. to remove a cluster via the UI. May not be recommendable when Headlamp is deployed as a service.")
@@ -803,6 +976,44 @@ func addTelemetryFlags(f *flag.FlagSet) {
 	f.Bool("use-otlp-http", false, "Use HTTP instead of gRPC for OTLP export")
 	f.Bool("stdout-trace-enabled", false, "Enable tracing output to stdout")
 	f.Float64("sampling-rate", 1.0, "Sampling rate for traces")
+}
+
+// Defaults for namespace discovery. A run needs up to 5 access reviews per
+// namespace the user cannot access, so the defaults cover roughly 600 namespaces.
+const (
+	DefaultNamespaceDiscoveryQPS     = 100
+	DefaultNamespaceDiscoveryTimeout = 30 * time.Second
+)
+
+// Defaults for failed Helm repository index fetches: 5 at once, refilled at
+// 10 per minute, each failure answered after at least 1s.
+const (
+	DefaultHelmRepositoryFailureRate  = "10/m"
+	DefaultHelmRepositoryFailureBurst = 5
+	DefaultHelmRepositoryFailureDelay = time.Second
+	maxHelmRepositoryFailureDelay     = 10 * time.Second
+)
+
+var helmRepositoryFailureRatePattern = regexp.MustCompile(`^([0-9]+)/([smh])$`)
+
+func addNamespaceDiscoveryFlags(f *flag.FlagSet) {
+	f.Bool("enable-namespace-discovery", false,
+		"In-cluster only: list namespace names with the Headlamp service account and show users "+
+			"who cannot list namespaces the ones they can access (checked with their own token)")
+	f.Float64("namespace-discovery-qps", DefaultNamespaceDiscoveryQPS,
+		"Access reviews per second for one namespace discovery run. A run needs up to "+
+			"4 reviews per namespace, so raise this (or the timeout) for clusters with many namespaces")
+	f.Duration("namespace-discovery-timeout", DefaultNamespaceDiscoveryTimeout,
+		"Time limit for one namespace discovery run")
+}
+
+func addHelmFlags(f *flag.FlagSet) {
+	f.String("helm-repository-failure-rate", DefaultHelmRepositoryFailureRate,
+		"Failed Helm repository index fetches allowed per user, as N/s, N/m or N/h")
+	f.Int("helm-repository-failure-burst", DefaultHelmRepositoryFailureBurst,
+		"Failed Helm repository index fetches allowed per user in a burst")
+	f.Duration("helm-repository-failure-delay", DefaultHelmRepositoryFailureDelay,
+		"Minimum response time for failed Helm repository index fetches (0 disables, max 10s)")
 }
 
 func addTLSFlags(f *flag.FlagSet) {

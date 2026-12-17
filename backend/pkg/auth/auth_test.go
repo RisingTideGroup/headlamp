@@ -18,6 +18,7 @@ package auth_test
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -29,6 +30,8 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -270,6 +273,59 @@ func TestParseClusterAndToken(t *testing.T) {
 	}
 }
 
+func TestStripBaseURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		path    string
+		baseURL string
+		want    string
+	}{
+		{"no base URL", "/clusters/main/api", "", "/clusters/main/api"},
+		{"strips base URL", "/dev/headlamp/clusters/main/api", "/dev/headlamp", "/clusters/main/api"},
+		{"base URL with trailing slash", "/dev/headlamp/clusters/main/api", "/dev/headlamp/", "/clusters/main/api"},
+		{"path is the base URL", "/dev/headlamp", "/dev/headlamp", "/"},
+		{"only matches on a segment boundary", "/dev/hlx/clusters/main/api", "/dev/hl", "/dev/hlx/clusters/main/api"},
+		{"path outside base URL", "/clusters/main/api", "/dev/headlamp", "/clusters/main/api"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, auth.StripBaseURL(tt.path, tt.baseURL))
+		})
+	}
+}
+
+func TestParseClusterAndTokenWithBaseURL(t *testing.T) {
+	const baseURL = "/dev/internal/headlamp"
+
+	tests := []struct {
+		name        string
+		url         string
+		wantCluster string
+		wantToken   string
+	}{
+		{"cluster request under base URL", baseURL + "/clusters/main/api/v1/pods", "main", "cookie-token"},
+		{"request outside base URL", "/other/clusters/main/api/v1/pods", "", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, tt.url, nil)
+			req.AddCookie(&http.Cookie{
+				Name:     fmt.Sprintf("headlamp-auth-%s.0", auth.SanitizeClusterName("main")),
+				Value:    "cookie-token",
+				HttpOnly: true,
+				Secure:   true,
+				SameSite: http.SameSiteStrictMode,
+			})
+
+			cluster, token := auth.ParseClusterAndTokenWithBaseURL(req, baseURL)
+			assert.Equal(t, tt.wantCluster, cluster)
+			assert.Equal(t, tt.wantToken, token)
+		})
+	}
+}
+
 var berlinLocation = func() *time.Location {
 	loc, err := time.LoadLocation("Europe/Berlin")
 	if err != nil {
@@ -445,6 +501,10 @@ func (cacheStub) Get(ctx context.Context, k string) (interface{}, error) {
 	return nil, nil
 }
 
+func (cacheStub) UpdateIf(context.Context, string, interface{}, func(interface{}) bool) error {
+	return cache.ErrNotFound
+}
+
 func (cacheStub) GetAll(ctx context.Context, _ cache.Matcher) (map[string]interface{}, error) {
 	return map[string]interface{}{}, nil
 }
@@ -483,6 +543,24 @@ type fakeCache struct {
 
 var _ cache.Cache[interface{}] = (*fakeCache)(nil)
 
+func seedRefreshOwner(f *fakeCache, token, clientID, issuerURL string) {
+	if f.store == nil {
+		f.store = make(map[string]interface{})
+	}
+
+	f.store["oidc-token-owner-"+token] = clientID + "\x00" + issuerURL
+}
+
+func TestCacheOIDCRefreshOwnerUsesSessionTTL(t *testing.T) {
+	tokenCache := &fakeCache{store: make(map[string]interface{})}
+
+	require.NoError(t, auth.CacheOIDCRefreshOwner(
+		t.Context(), tokenCache, "token", "client", "https://issuer.example", 90*time.Second,
+	))
+	require.Len(t, tokenCache.setWithTTLCalls, 1)
+	assert.Equal(t, 90*time.Second, tokenCache.setWithTTLCalls[0].ttl)
+}
+
 func (f *fakeCache) Get(_ context.Context, key string) (interface{}, error) {
 	if f.errOnGet != nil {
 		return nil, f.errOnGet
@@ -502,6 +580,29 @@ func (f *fakeCache) Set(_ context.Context, key string, val interface{}) error {
 	}{key, val})
 
 	return f.errOnSet
+}
+
+func (f *fakeCache) UpdateIf(ctx context.Context, key string, val interface{}, matches func(interface{}) bool) error {
+	if f.errOnGet != nil {
+		return f.errOnGet
+	}
+
+	current, ok := f.store[key]
+	if !ok {
+		return cache.ErrNotFound
+	}
+
+	if !matches(current) {
+		return errors.New("cache entry changed")
+	}
+
+	if err := f.Set(ctx, key, val); err != nil {
+		return err
+	}
+
+	f.store[key] = val
+
+	return nil
 }
 
 func (f *fakeCache) SetWithTTL(_ context.Context, key string, val interface{}, ttl time.Duration) error {
@@ -905,6 +1006,7 @@ func TestRefreshAndCacheNewToken_Success(t *testing.T) {
 	})
 
 	config := &kubeconfig.OidcConfig{ClientID: "cid", ClientSecret: "secret"}
+	seedRefreshOwner(fc, oldToken, config.ClientID, srv.URL)
 	tok, err := auth.RefreshAndCacheNewToken(
 		context.Background(), config, fc, "id_token", oldToken, srv.URL, "", time.Hour)
 	require.NoError(t, err)
@@ -915,17 +1017,22 @@ func TestRefreshAndCacheNewToken_Success(t *testing.T) {
 	assert.Equal(t, "oidc-token-NEW", fc.setCalls[0].key)
 	assert.Equal(t, refreshNew, fc.setCalls[0].val)
 
-	require.Len(t, fc.setWithTTLCalls, 2)
+	require.Len(t, fc.setWithTTLCalls, 3)
 	assert.Equal(t, "oidc-id-token-NEW", fc.setWithTTLCalls[0].key)
 	assert.Equal(t, "NEW", fc.setWithTTLCalls[0].val)
 	assert.Positive(t, fc.setWithTTLCalls[0].ttl)
 	assert.Equal(t, oldKey, fc.setWithTTLCalls[1].key)
 	assert.Equal(t, "REFRESH_OLD", fc.setWithTTLCalls[1].val)
 	assert.Equal(t, 10*time.Second, fc.setWithTTLCalls[1].ttl)
+	assert.Equal(t, "oidc-token-owner-NEW", fc.setWithTTLCalls[2].key)
+	assert.Equal(t, "cid\x00"+srv.URL, fc.setWithTTLCalls[2].val)
+	assert.Equal(t, time.Hour, fc.setWithTTLCalls[2].ttl)
 	assert.Empty(t, fc.deleteCalls)
-	require.Len(t, fc.updateTTLCalls, 1)
+	require.Len(t, fc.updateTTLCalls, 2)
 	assert.Equal(t, "oidc-id-token-"+oldToken, fc.updateTTLCalls[0].key)
 	assert.Equal(t, 10*time.Second, fc.updateTTLCalls[0].ttl)
+	assert.Equal(t, "oidc-token-owner-"+oldToken, fc.updateTTLCalls[1].key)
+	assert.Equal(t, 10*time.Second, fc.updateTTLCalls[1].ttl)
 }
 
 func TestRefreshAndCacheNewToken_ValidatorIssuerOverride(t *testing.T) {
@@ -948,6 +1055,7 @@ func TestRefreshAndCacheNewToken_ValidatorIssuerOverride(t *testing.T) {
 	})
 
 	config := &kubeconfig.OidcConfig{ClientID: "cid", ClientSecret: "secret"}
+	seedRefreshOwner(fc, oldToken, config.ClientID, srv.URL)
 	_, err := auth.RefreshAndCacheNewToken(context.Background(), config, fc, "id_token", oldToken, srv.URL, "", time.Hour)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "did not match")
@@ -966,11 +1074,40 @@ func TestRefreshAndCacheNewToken_ProviderError(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
+	fc := &fakeCache{store: map[string]interface{}{"oidc-token-OLD": "REFRESH_OLD"}}
+	seedRefreshOwner(fc, "OLD", config.ClientID, srv.URL)
 	_, err := auth.RefreshAndCacheNewToken(
-		context.Background(), config, &fakeCache{}, "id_token", "OLD", srv.URL, "", time.Hour,
+		context.Background(), config, fc, "id_token", "OLD", srv.URL, "", time.Hour,
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "getting provider")
+}
+
+func TestRefreshAndCacheNewTokenRejectsUntrustedIssuerBeforeDiscovery(t *testing.T) {
+	const oldToken = "OLD"
+
+	var requests atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		http.Error(w, "must not be contacted", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	fc := &fakeCache{store: map[string]interface{}{"oidc-token-" + oldToken: "REFRESH_OLD"}}
+	seedRefreshOwner(fc, oldToken, "trusted-client", "https://trusted.example")
+	_, err := auth.RefreshAndCacheNewToken(
+		context.Background(),
+		&kubeconfig.OidcConfig{ClientID: "trusted-client"},
+		fc,
+		"id_token",
+		oldToken,
+		srv.URL,
+		"",
+		time.Hour,
+	)
+	require.ErrorContains(t, err, "not owned by this issuer and client")
+	assert.Zero(t, requests.Load())
 }
 
 func TestRefreshAndCacheNewToken_TokenError(t *testing.T) {
@@ -984,6 +1121,7 @@ func TestRefreshAndCacheNewToken_TokenError(t *testing.T) {
 	})
 
 	config := &kubeconfig.OidcConfig{ClientID: "cid", ClientSecret: "secret"}
+	seedRefreshOwner(fc, oldToken, config.ClientID, srv.URL)
 	_, err := auth.RefreshAndCacheNewToken(context.Background(), config, fc, "id_token", oldToken, srv.URL, "", time.Hour)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "refreshing token")
@@ -1008,6 +1146,7 @@ func TestRefreshAndSetToken_DefaultsToIDToken(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		require.NoError(t, json.NewEncoder(w).Encode(oauthSuccessBody))
 	})
+	seedRefreshOwner(fc, oldToken, "cid", srv.URL)
 
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/clusters/"+cluster, nil)
 	rr := httptest.NewRecorder()
@@ -1021,7 +1160,7 @@ func TestRefreshAndSetToken_DefaultsToIDToken(t *testing.T) {
 		Writer:           rr,
 		Request:          req,
 		TelemetryHandler: &telemetry.RequestHandler{},
-		OIDCIdpIssuerURL: "",
+		OIDCIdpIssuerURL: "https://unused-global-issuer.example",
 		BaseURL:          "",
 	})
 
@@ -1062,6 +1201,7 @@ func TestRefreshAndSetToken_UsesAccessToken(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		require.NoError(t, json.NewEncoder(w).Encode(tokenBody))
 	})
+	seedRefreshOwner(fc, oldToken, "cid", srv.URL)
 
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/clusters/"+cluster, nil)
 	rr := httptest.NewRecorder()
@@ -1089,11 +1229,93 @@ func TestRefreshAndSetToken_UsesAccessToken(t *testing.T) {
 	require.True(t, ok, "expected auth cookie to be set")
 	assert.Equal(t, "ACCESS_NEW", cookieVal)
 	assert.Equal(t, "Bearer ACCESS_NEW", req.Header.Get("Authorization"))
+	assert.Equal(t, "1", resp.Header.Get("X-Headlamp-Auth-Changed"))
 
 	idToken, ok := findIDTokenCookie(resp, cluster)
 	require.True(t, ok, "expected refreshed ID token cookie to be set")
 	assert.Equal(t, "ID_NEW", idToken)
 	assert.Equal(t, 90*time.Second, fc.setWithTTLCalls[0].ttl)
+}
+
+//nolint:funlen // Verifies the complete concurrent refresh, cookie, and notification lifecycle.
+func TestRefreshAndSetTokenCoalescesConcurrentCredentialNotifications(t *testing.T) {
+	const (
+		oldToken = "OLD-CONCURRENT"
+		cluster  = "concurrent-refresh"
+	)
+
+	fc := &fakeCache{store: map[string]interface{}{"oidc-token-" + oldToken: "REFRESH_OLD"}}
+
+	var exchanges atomic.Int32
+
+	exchangeStarted := make(chan struct{})
+	releaseExchange := make(chan struct{})
+	srv := newOIDCProviderServer(t, "", func(w http.ResponseWriter, r *http.Request) {
+		exchanges.Add(1)
+
+		select {
+		case <-exchangeStarted:
+		default:
+			close(exchangeStarted)
+		}
+
+		<-releaseExchange
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(oauthSuccessBody))
+	})
+	seedRefreshOwner(fc, oldToken, "cid", srv.URL)
+
+	params := auth.RefreshAndSetTokenParams{
+		Ctx:              context.Background(),
+		OIDCAuthConfig:   &kubeconfig.OidcConfig{ClientID: "cid", ClientSecret: "secret"},
+		Cache:            fc,
+		Token:            oldToken,
+		Cluster:          cluster,
+		TelemetryHandler: &telemetry.RequestHandler{},
+		OIDCIdpIssuerURL: srv.URL,
+		SessionTTL:       90,
+	}
+	recorders := []*httptest.ResponseRecorder{httptest.NewRecorder(), httptest.NewRecorder()}
+	requests := []*http.Request{
+		httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/clusters/"+cluster, nil),
+		httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/clusters/"+cluster, nil),
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	for i := range 2 {
+		go func() {
+			defer wg.Done()
+
+			requestParams := params
+			requestParams.Writer = recorders[i]
+			requestParams.Request = requests[i]
+			auth.RefreshAndSetToken(requestParams)
+		}()
+	}
+
+	<-exchangeStarted
+	time.Sleep(25 * time.Millisecond)
+	close(releaseExchange)
+	wg.Wait()
+
+	require.EqualValues(t, 1, exchanges.Load())
+
+	notifications := 0
+
+	for i, recorder := range recorders {
+		assert.Equal(t, "Bearer NEW", requests[i].Header.Get("Authorization"))
+
+		if recorder.Header().Get("X-Headlamp-Auth-Changed") == "1" {
+			notifications++
+		}
+
+		_, ok := findAuthCookie(recorder.Result(), cluster)
+		assert.True(t, ok)
+	}
+
+	assert.Equal(t, 1, notifications)
 }
 
 //nolint:funlen // The regression test covers the complete refresh and cookie/cache lifecycle.
@@ -1123,6 +1345,7 @@ func TestRefreshAndSetToken_AccessTokenWithoutIDTokenPreservesLogoutCookie(t *te
 		w.Header().Set("Content-Type", "application/json")
 		require.NoError(t, json.NewEncoder(w).Encode(tokenBody))
 	})
+	seedRefreshOwner(fc, oldToken, "cid", srv.URL)
 
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/clusters/"+cluster, nil)
 	rr := httptest.NewRecorder()
@@ -1159,9 +1382,11 @@ func TestRefreshAndSetToken_AccessTokenWithoutIDTokenPreservesLogoutCookie(t *te
 	assert.Equal(t, "ID_ORIGINAL", idTokenCacheCall.val)
 	assert.Equal(t, 24*time.Hour, idTokenCacheCall.ttl)
 	assert.Empty(t, fc.deleteCalls)
-	require.Len(t, fc.updateTTLCalls, 1)
+	require.Len(t, fc.updateTTLCalls, 2)
 	assert.Equal(t, "oidc-id-token-"+oldToken, fc.updateTTLCalls[0].key)
 	assert.Equal(t, 10*time.Second, fc.updateTTLCalls[0].ttl)
+	assert.Equal(t, "oidc-token-owner-"+oldToken, fc.updateTTLCalls[1].key)
+	assert.Equal(t, 10*time.Second, fc.updateTTLCalls[1].ttl)
 }
 
 func TestTwoRefreshesFromOldAccessTokenRetainLogoutHint(t *testing.T) {
@@ -1368,6 +1593,49 @@ func TestConfigureTLSContext_CACert_PreservesDefaults(t *testing.T) {
 	assert.NotNil(t, tr.TLSClientConfig.RootCAs, "RootCAs should be set")
 }
 
+func TestConfigureTLSContextPreservesClonedMinimumVersion(t *testing.T) {
+	original := http.DefaultTransport
+	base := original.(*http.Transport).Clone()
+	base.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
+	http.DefaultTransport = base
+
+	t.Cleanup(func() {
+		http.DefaultTransport = original
+	})
+
+	skipTLSVerify := true
+	ctx := auth.ConfigureTLSContext(context.Background(), &skipTLSVerify, nil)
+	client, ok := ctx.Value(oauth2.HTTPClient).(*http.Client)
+	require.True(t, ok)
+	transport, ok := client.Transport.(*http.Transport)
+	require.True(t, ok)
+	assert.Equal(t, uint16(tls.VersionTLS13), transport.TLSClientConfig.MinVersion)
+}
+
+func TestConfigureTLSContextConnectsToTLS12OnlyOIDCProvider(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	//nolint:gosec // Intentionally only accepts TLS 1.2 to verify backwards compatibility.
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	skipTLSVerify := true
+	ctx := auth.ConfigureTLSContext(context.Background(), &skipTLSVerify, nil)
+	client := ctx.Value(oauth2.HTTPClient).(*http.Client)
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, server.URL, nil)
+	require.NoError(t, err)
+	response, err := client.Do(request)
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		require.NoError(t, response.Body.Close())
+	})
+
+	assert.Equal(t, http.StatusNoContent, response.StatusCode)
+}
+
 func makeTestToken(t *testing.T, claims map[string]interface{}) string {
 	// helper to build unsigned JWT-like string for tests
 	header := map[string]string{"alg": "none", "typ": "JWT"}
@@ -1431,6 +1699,44 @@ func TestHandleMe_Success(t *testing.T) {
 	assert.Equal(t, "application/json", rr.Header().Get("Content-Type"))
 	assert.Equal(t, "no-store, no-cache, must-revalidate, private", rr.Header().Get("Cache-Control"))
 	assert.Equal(t, "Cookie", rr.Header().Get("Vary"))
+}
+
+func TestHandleMe_BaseURL(t *testing.T) {
+	t.Parallel()
+
+	token := makeTestToken(t, map[string]interface{}{
+		"preferred_username": "alice",
+		"exp":                float64(time.Now().Add(time.Hour).Unix()),
+	})
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
+		"/dev/internal/headlamp/clusters/test/me", nil)
+	req = mux.SetURLVars(req, map[string]string{"clusterName": "test"})
+	req.AddCookie(&http.Cookie{
+		Name:     fmt.Sprintf("headlamp-auth-%s.0", auth.SanitizeClusterName("test")),
+		Value:    token,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+	})
+
+	rr := httptest.NewRecorder()
+
+	handler := auth.HandleMe(auth.MeHandlerOptions{
+		UsernamePaths: "preferred_username",
+		BaseURL:       "/dev/internal/headlamp",
+	})
+
+	handler(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	var got struct {
+		Username string `json:"username"`
+	}
+
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &got))
+	assert.Equal(t, "alice", got.Username)
 }
 
 func TestHandleMe_HeaderToken(t *testing.T) {

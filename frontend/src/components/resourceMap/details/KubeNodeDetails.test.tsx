@@ -28,8 +28,14 @@ vi.mock('../../../lib/k8s/deployment', () => ({ default: class Deployment {} }))
 vi.mock('../../../lib/k8s/jobSet', () => ({ default: class JobSet {} }));
 vi.mock('../../../lib/k8s/leaderWorkerSet', () => ({ default: class LeaderWorkerSet {} }));
 vi.mock('../../../lib/k8s/replicaSet', () => ({ default: class ReplicaSet {} }));
+vi.mock('../../certificatesigningrequest/Details', () => ({
+  default: makeDetails('CertificateSigningRequest'),
+}));
 vi.mock('../../compositePodGroup/Details', () => ({
   default: makeDetails('CompositePodGroup'),
+}));
+vi.mock('../../clustertrustbundle/Details', () => ({
+  default: makeDetails('ClusterTrustBundle'),
 }));
 vi.mock('../../configmap/Details', () => ({ default: makeDetails('ConfigMap') }));
 vi.mock('../../crd/CustomResourceDetails', () => ({
@@ -144,6 +150,8 @@ const dispatchCases = [
   ['ResourceSlice', 'ResourceSlice'],
   ['ResourceQuota', 'ResourceQuota'],
   ['ClusterRole', 'Role'],
+  ['ClusterRoleBinding', 'RoleBinding'],
+  ['ClusterTrustBundle', 'ClusterTrustBundle'],
   ['Role', 'Role'],
   ['RoleBinding', 'RoleBinding'],
   ['RuntimeClass', 'RuntimeClass'],
@@ -159,6 +167,7 @@ const dispatchCases = [
   ['MutatingAdmissionPolicyBinding', 'MutatingAdmissionPolicyBinding'],
   ['MutatingWebhookConfiguration', 'MutatingWebhookConfiguration'],
   ['ValidatingWebhookConfiguration', 'ValidatingWebhookConfiguration'],
+  ['CertificateSigningRequest', 'CertificateSigningRequest'],
   ['IngressClass', 'IngressClass'],
   ['CustomResourceDefinition', 'CustomResourceDefinition'],
   ['crd', 'CustomResourceDefinition'],

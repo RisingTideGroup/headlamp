@@ -20,7 +20,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 	"time"
 
@@ -158,6 +157,39 @@ func TestParseOidcAutoLogin(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, conf)
 	assert.True(t, conf.OidcAutoLogin)
+}
+
+func TestParseCacheMaxClientsets(t *testing.T) {
+	tests := []struct {
+		name   string
+		args   []string
+		verify func(*testing.T, *config.Config)
+	}{
+		{
+			name: "default_value",
+			args: nil,
+			verify: func(t *testing.T, conf *config.Config) {
+				assert.Equal(t, config.DefaultCacheMaxClientsets, conf.CacheMaxClientsets)
+			},
+		},
+		{
+			name: "flag_configured",
+			args: []string{"go run ./cmd", "--cache-max-clientsets=512"},
+			verify: func(t *testing.T, conf *config.Config) {
+				assert.Equal(t, 512, conf.CacheMaxClientsets)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conf, err := config.Parse(tt.args)
+			require.NoError(t, err)
+			require.NotNil(t, conf)
+
+			tt.verify(t, conf)
+		})
+	}
 }
 
 func TestParseAppName(t *testing.T) {
@@ -479,6 +511,26 @@ var parseFlagTests = []parseFlagTest{
 		args: []string{"go run ./cmd", "--enable-dynamic-clusters"},
 		verify: func(t *testing.T, conf *config.Config) {
 			assert.Equal(t, true, conf.EnableDynamicClusters)
+		},
+	},
+	{
+		name: "dynamic_cluster_allowed_networks",
+		args: []string{
+			"go run ./cmd",
+			"--dynamic-cluster-allowed-networks=10.0.0.0/8,fd00::/8",
+		},
+		verify: func(t *testing.T, conf *config.Config) {
+			assert.Equal(t, "10.0.0.0/8,fd00::/8", conf.DynamicClusterAllowedNetworks)
+		},
+	},
+	{
+		name: "dynamic_cluster_allowed_ports",
+		args: []string{
+			"go run ./cmd",
+			"--dynamic-cluster-allowed-ports=8443,30000-32767",
+		},
+		verify: func(t *testing.T, conf *config.Config) {
+			assert.Equal(t, "8443,30000-32767", conf.DynamicClusterAllowedPorts)
 		},
 	},
 	{
@@ -1169,6 +1221,22 @@ func TestOIDCSecretFilesEnvironmentVariables(t *testing.T) {
 	})
 }
 
+func TestWatchPluginsChangesInClusterDefaults(t *testing.T) {
+	require.NoError(t, os.Unsetenv("HEADLAMP_CONFIG_WATCH_PLUGINS_CHANGES"))
+
+	conf, err := config.Parse([]string{"go run ./cmd", "--in-cluster"})
+	require.NoError(t, err)
+	require.NotNil(t, conf)
+	assert.Equal(t, false, conf.WatchPluginsChanges)
+}
+
+func TestWatchPluginsChangesInClusterFlagOverride(t *testing.T) {
+	conf, err := config.Parse([]string{"go run ./cmd", "--in-cluster", "--watch-plugins-changes=true"})
+	require.NoError(t, err)
+	require.NotNil(t, conf)
+	assert.Equal(t, true, conf.WatchPluginsChanges)
+}
+
 var applyMeDefaultsTests = []struct {
 	name             string
 	usernamePath     string
@@ -1322,6 +1390,247 @@ func TestValidateSessionTTL(t *testing.T) {
 	}
 }
 
+func TestValidatePort(t *testing.T) {
+	tests := []struct {
+		name          string
+		args          []string
+		expectError   bool
+		errorContains string
+	}{
+		{
+			name:          "port_zero",
+			args:          []string{"go run ./cmd", "--port=0"},
+			expectError:   true,
+			errorContains: "port must be between 1 and 65535",
+		},
+		{
+			name:          "port_above_max",
+			args:          []string{"go run ./cmd", "--port=65536"},
+			expectError:   true,
+			errorContains: "port must be between 1 and 65535",
+		},
+		{
+			name:        "port_max",
+			args:        []string{"go run ./cmd", "--port=65535"},
+			expectError: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conf, err := config.Parse(tt.args)
+			if tt.expectError {
+				require.Error(t, err)
+				require.Nil(t, conf)
+				assert.Contains(t, err.Error(), tt.errorContains)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, conf)
+			}
+		})
+	}
+}
+
+func TestValidateCacheMaxClientsets(t *testing.T) {
+	tests := []struct {
+		name          string
+		args          []string
+		expectError   bool
+		errorContains string
+	}{
+		{
+			name:          "cache_max_clientsets_zero",
+			args:          []string{"go run ./cmd", "--cache-max-clientsets=0"},
+			expectError:   true,
+			errorContains: "cache-max-clientsets cannot be negative or equal to zero",
+		},
+		{
+			name:          "cache_max_clientsets_negative",
+			args:          []string{"go run ./cmd", "--cache-max-clientsets=-1"},
+			expectError:   true,
+			errorContains: "cache-max-clientsets cannot be negative or equal to zero",
+		},
+		{
+			name:        "cache_max_clientsets_valid",
+			args:        []string{"go run ./cmd", "--cache-max-clientsets=512"},
+			expectError: false,
+		},
+		{
+			name:        "cache_max_clientsets_default",
+			args:        []string{"go run ./cmd"},
+			expectError: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conf, err := config.Parse(tt.args)
+			if tt.expectError {
+				require.Error(t, err)
+				require.Nil(t, conf)
+				assert.Contains(t, err.Error(), tt.errorContains)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, conf)
+			}
+		})
+	}
+}
+
+func TestCacheMaxClientsetsExplicitTracking(t *testing.T) {
+	t.Run("omitted option leaves CacheMaxClientsetsExplicit false", func(t *testing.T) {
+		conf, err := config.Parse([]string{"go run ./cmd"})
+		require.NoError(t, err)
+		assert.Equal(t, config.DefaultCacheMaxClientsets, conf.CacheMaxClientsets)
+		assert.False(t, conf.CacheMaxClientsetsExplicit)
+	})
+
+	t.Run("explicit default flag sets CacheMaxClientsetsExplicit true", func(t *testing.T) {
+		conf, err := config.Parse([]string{"go run ./cmd", "--cache-max-clientsets=256"})
+		require.NoError(t, err)
+		assert.Equal(t, config.DefaultCacheMaxClientsets, conf.CacheMaxClientsets)
+		assert.True(t, conf.CacheMaxClientsetsExplicit)
+	})
+
+	t.Run("explicit default env sets CacheMaxClientsetsExplicit true", func(t *testing.T) {
+		t.Setenv("HEADLAMP_CONFIG_CACHE_MAX_CLIENTSETS", "256")
+
+		conf, err := config.Parse([]string{"go run ./cmd"})
+		require.NoError(t, err)
+		assert.Equal(t, config.DefaultCacheMaxClientsets, conf.CacheMaxClientsets)
+		assert.True(t, conf.CacheMaxClientsetsExplicit)
+	})
+}
+
+func TestValidateLogLevel(t *testing.T) {
+	tests := []struct {
+		name          string
+		args          []string
+		expectError   bool
+		errorContains string
+	}{
+		{
+			name:        "log_level_debug",
+			args:        []string{"go run ./cmd", "--log-level=debug"},
+			expectError: false,
+		},
+		{
+			name:        "log_level_error",
+			args:        []string{"go run ./cmd", "--log-level=error"},
+			expectError: false,
+		},
+		{
+			name:        "log_level_empty",
+			args:        []string{"go run ./cmd", "--log-level="},
+			expectError: false,
+		},
+		{
+			name:        "log_level_whitespace",
+			args:        []string{"go run ./cmd", "--log-level= \t"},
+			expectError: false,
+		},
+		{
+			name:          "log_level_invalid",
+			args:          []string{"go run ./cmd", "--log-level=verbose"},
+			expectError:   true,
+			errorContains: "log-level must be one of debug, info, warn, or error",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conf, err := config.Parse(tt.args)
+			if tt.expectError {
+				require.Error(t, err)
+				require.Nil(t, conf)
+				assert.Contains(t, err.Error(), tt.errorContains)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, conf)
+			}
+		})
+	}
+}
+
+func TestValidateDynamicClusterAllowedNetworks(t *testing.T) {
+	_, err := config.Parse([]string{
+		"go run ./cmd",
+		"--dynamic-cluster-allowed-networks=10.0.0.0/99",
+	})
+	require.ErrorContains(t, err, "dynamic-cluster-allowed-networks")
+}
+
+func TestValidateDynamicClusterAllowedPorts(t *testing.T) {
+	_, err := config.Parse([]string{
+		"go run ./cmd",
+		"--dynamic-cluster-allowed-ports=30000-29999",
+	})
+	require.ErrorContains(t, err, "dynamic-cluster-allowed-ports")
+}
+
+func TestValidateTLSPaths(t *testing.T) {
+	tlsTestDataPath := filepath.Join("..", "..", "cmd", "headlamp_testdata")
+	validCertPath := filepath.Join(tlsTestDataPath, "headlamp.crt")
+	validKeyPath := filepath.Join(tlsTestDataPath, "headlamp.key")
+	missingPath := filepath.Join(t.TempDir(), "missing.pem")
+	tlsArgs := func(certPath, keyPath string) []string {
+		return []string{"go run ./cmd", "--tls-cert-path=" + certPath, "--tls-key-path=" + keyPath}
+	}
+
+	tests := []struct {
+		name          string
+		args          []string
+		errorContains string
+	}{
+		{
+			name:          "tls_cert_without_key",
+			args:          []string{"go run ./cmd", "--tls-cert-path=/tmp/tls.crt"},
+			errorContains: "tls-cert-path and tls-key-path must be configured together",
+		},
+		{
+			name:          "tls_key_without_cert",
+			args:          []string{"go run ./cmd", "--tls-key-path=/tmp/tls.key"},
+			errorContains: "tls-cert-path and tls-key-path must be configured together",
+		},
+		{
+			name: "tls_invalid_pair",
+			args: tlsArgs(
+				filepath.Join(getTestDataPath(), "valid_ca.pem"),
+				filepath.Join(getTestDataPath(), "invalid_ca.pem"),
+			),
+			errorContains: "invalid tls certificate or key path",
+		},
+		{
+			name: "tls_valid_pair",
+			args: tlsArgs(validCertPath, validKeyPath),
+		},
+		{
+			name:          "tls_missing_cert",
+			args:          tlsArgs(missingPath, validKeyPath),
+			errorContains: "invalid tls certificate or key path",
+		},
+		{
+			name:          "tls_missing_key",
+			args:          tlsArgs(validCertPath, missingPath),
+			errorContains: "invalid tls certificate or key path",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conf, err := config.Parse(tt.args)
+			if tt.errorContains != "" {
+				require.Error(t, err)
+				require.Nil(t, conf)
+				assert.Contains(t, err.Error(), tt.errorContains)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, conf)
+			}
+		})
+	}
+}
+
 var validateTracingTests = []struct {
 	name          string
 	args          []string
@@ -1388,12 +1697,15 @@ func TestValidateTracing(t *testing.T) {
 
 func TestMakeHeadlampKubeConfigsDir(t *testing.T) {
 	tmpDir := t.TempDir()
+	expectedDir := filepath.Join(tmpDir, "Headlamp", "kubeconfigs")
 
 	switch runtime.GOOS {
 	case "windows":
 		t.Setenv("APPDATA", tmpDir)
+		expectedDir = filepath.Join(tmpDir, "Headlamp", "Config", "kubeconfigs")
 	case "darwin":
 		t.Setenv("HOME", tmpDir)
+		expectedDir = filepath.Join(tmpDir, "Library", "Application Support", "Headlamp", "kubeconfigs")
 	default:
 		t.Setenv("XDG_CONFIG_HOME", tmpDir)
 	}
@@ -1405,7 +1717,7 @@ func TestMakeHeadlampKubeConfigsDir(t *testing.T) {
 	info, err := os.Stat(dir)
 	require.NoError(t, err)
 	assert.True(t, info.IsDir())
-	assert.True(t, strings.HasPrefix(dir, tmpDir))
+	assert.Equal(t, expectedDir, dir)
 }
 
 func TestMakeKubeConfigsDir(t *testing.T) {
@@ -1456,12 +1768,15 @@ func TestMakeKubeConfigsDir(t *testing.T) {
 
 func TestDefaultHeadlampKubeConfigFile(t *testing.T) {
 	tmpDir := t.TempDir()
+	expectedDir := filepath.Join(tmpDir, "Headlamp", "kubeconfigs")
 
 	switch runtime.GOOS {
 	case "windows":
 		t.Setenv("APPDATA", tmpDir)
+		expectedDir = filepath.Join(tmpDir, "Headlamp", "Config", "kubeconfigs")
 	case "darwin":
 		t.Setenv("HOME", tmpDir)
+		expectedDir = filepath.Join(tmpDir, "Library", "Application Support", "Headlamp", "kubeconfigs")
 	default:
 		t.Setenv("XDG_CONFIG_HOME", tmpDir)
 	}
@@ -1470,7 +1785,7 @@ func TestDefaultHeadlampKubeConfigFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEmpty(t, path)
 	assert.Equal(t, "config", filepath.Base(path))
-	assert.True(t, strings.HasPrefix(path, tmpDir))
+	assert.Equal(t, filepath.Join(expectedDir, "config"), path)
 
 	info, err := os.Stat(filepath.Dir(path))
 	require.NoError(t, err)
@@ -1720,4 +2035,96 @@ func TestClusterAPIDiscoveryConfiguration(t *testing.T) {
 	require.True(t, parsed.DiscoverySources["cluster_api"].Enabled)
 	require.False(t, parsed.DiscoverySources["cluster_inventory"].Enabled)
 	require.Equal(t, "workloads", parsed.DiscoverySources["cluster_api"].Namespaces)
+}
+
+func TestParseNamespaceDiscoveryRequiresInCluster(t *testing.T) {
+	_, err := config.Parse([]string{"go run ./cmd", "--enable-namespace-discovery"})
+	require.ErrorContains(t, err, "--enable-namespace-discovery is only meant to be used with --in-cluster")
+
+	conf, err := config.Parse([]string{"go run ./cmd", "--in-cluster", "--enable-namespace-discovery"})
+	require.NoError(t, err)
+	assert.True(t, conf.EnableNamespaceDiscovery)
+}
+
+func TestParseNamespaceDiscoveryLimits(t *testing.T) {
+	conf, err := config.Parse([]string{"go run ./cmd", "--in-cluster", "--enable-namespace-discovery"})
+	require.NoError(t, err)
+	assert.InDelta(t, config.DefaultNamespaceDiscoveryQPS, conf.NamespaceDiscoveryQPS, 0)
+	assert.Equal(t, config.DefaultNamespaceDiscoveryTimeout, conf.NamespaceDiscoveryTimeout)
+
+	conf, err = config.Parse([]string{
+		"go run ./cmd", "--in-cluster", "--enable-namespace-discovery",
+		"--namespace-discovery-qps=500", "--namespace-discovery-timeout=2m",
+	})
+	require.NoError(t, err)
+	assert.InDelta(t, 500, conf.NamespaceDiscoveryQPS, 0)
+	assert.Equal(t, 2*time.Minute, conf.NamespaceDiscoveryTimeout)
+
+	_, err = config.Parse([]string{
+		"go run ./cmd", "--in-cluster", "--enable-namespace-discovery", "--namespace-discovery-qps=0",
+	})
+	require.ErrorContains(t, err, "must be greater than zero")
+}
+
+func TestParseHelmRepositoryFailureLimits(t *testing.T) {
+	conf, err := config.Parse([]string{"go run ./cmd"})
+	require.NoError(t, err)
+	assert.Equal(t, "10/m", conf.HelmRepositoryFailureRate)
+	assert.Equal(t, 5, conf.HelmRepositoryFailureBurst)
+	assert.Equal(t, time.Second, conf.HelmRepositoryFailureDelay)
+
+	conf, err = config.Parse([]string{
+		"go run ./cmd", "--helm-repository-failure-rate=3/h",
+		"--helm-repository-failure-burst=2", "--helm-repository-failure-delay=0",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "3/h", conf.HelmRepositoryFailureRate)
+	assert.Equal(t, 2, conf.HelmRepositoryFailureBurst)
+	assert.Zero(t, conf.HelmRepositoryFailureDelay)
+
+	t.Setenv("HEADLAMP_CONFIG_HELM_REPOSITORY_FAILURE_RATE", "1/s")
+	t.Setenv("HEADLAMP_CONFIG_HELM_REPOSITORY_FAILURE_BURST", "7")
+	t.Setenv("HEADLAMP_CONFIG_HELM_REPOSITORY_FAILURE_DELAY", "500ms")
+
+	conf, err = config.Parse([]string{"go run ./cmd"})
+	require.NoError(t, err)
+	assert.Equal(t, "1/s", conf.HelmRepositoryFailureRate)
+	assert.Equal(t, 7, conf.HelmRepositoryFailureBurst)
+	assert.Equal(t, 500*time.Millisecond, conf.HelmRepositoryFailureDelay)
+}
+
+func TestParseHelmRepositoryFailureLimitsRejectsInvalidValues(t *testing.T) {
+	tests := []struct {
+		arg     string
+		wantErr string
+	}{
+		{"--helm-repository-failure-rate=abc", "helm-repository-failure-rate must be N/s, N/m or N/h"},
+		{"--helm-repository-failure-rate=0/m", "helm-repository-failure-rate must be N/s, N/m or N/h"},
+		{"--helm-repository-failure-rate=-1/m", "helm-repository-failure-rate must be N/s, N/m or N/h"},
+		{"--helm-repository-failure-rate=10/d", "helm-repository-failure-rate must be N/s, N/m or N/h"},
+		{"--helm-repository-failure-burst=0", "helm-repository-failure-burst must be at least 1"},
+		{"--helm-repository-failure-delay=-1s", "helm-repository-failure-delay must be between 0 and 10s"},
+		{"--helm-repository-failure-delay=1m", "helm-repository-failure-delay must be between 0 and 10s"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.arg, func(t *testing.T) {
+			_, err := config.Parse([]string{"go run ./cmd", "--enable-helm", tc.arg})
+			require.ErrorContains(t, err, tc.wantErr)
+
+			// The limits apply only to Helm, so they aren't checked without it.
+			_, err = config.Parse([]string{"go run ./cmd", tc.arg})
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestParseHelmRepositoryFailureRate(t *testing.T) {
+	tests := map[string]float64{"10/m": 10.0 / 60, "2/s": 2, "36/h": 0.01}
+
+	for value, want := range tests {
+		limit, err := config.ParseHelmRepositoryFailureRate(value)
+		require.NoError(t, err)
+		assert.InDelta(t, want, float64(limit), 1e-9, value)
+	}
 }

@@ -15,8 +15,10 @@
  */
 
 import { Icon } from '@iconify/react';
+import { useSnackbar } from 'notistack';
 import React, { useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
+import { isUnverifiedNamespace } from '../../../lib/k8s/api/v2/useKubeObjectList';
 import { KubeObject } from '../../../lib/k8s/cluster';
 import { Activity } from '../../activity/Activity';
 import ActionButton, { ButtonStyle } from '../ActionButton';
@@ -46,7 +48,12 @@ function getActivityLocation() {
 
 function ViewButton({ item, buttonStyle, initialToggle }: ViewButtonProps) {
   const { t } = useTranslation();
-  const activityId = 'yaml-' + item.metadata.uid;
+  const { enqueueSnackbar } = useSnackbar();
+  // A namespace placeholder has no uid, so it is told apart by its cluster and name instead.
+  const activityId =
+    'yaml-' +
+    (item.metadata.uid ??
+      `${item.cluster}/${item.kind}/${item.metadata.namespace ?? ''}/${item.metadata.name}`);
   const launchRequestRef = React.useRef(0);
 
   const launchActivity = useCallback(async () => {
@@ -69,6 +76,13 @@ function ViewButton({ item, buttonStyle, initialToggle }: ViewButtonProps) {
         },
         err
       );
+      // A namespace placeholder is name-only, so showing it would misrepresent the namespace.
+      if ((item.kind === 'Secret' && 'dataCount' in item.jsonData) || isUnverifiedNamespace(item)) {
+        enqueueSnackbar(t('translation|Failed to load resources'), {
+          variant: 'error',
+        });
+        return;
+      }
     }
 
     if (requestId !== launchRequestRef.current) {
@@ -93,7 +107,7 @@ function ViewButton({ item, buttonStyle, initialToggle }: ViewButtonProps) {
         />
       ),
     });
-  }, [activityId, item]);
+  }, [activityId, enqueueSnackbar, item, t]);
 
   const initialToggleRef = React.useRef(initialToggle);
 

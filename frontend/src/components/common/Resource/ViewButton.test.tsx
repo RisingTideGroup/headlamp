@@ -18,11 +18,23 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { KubeObject } from '../../../lib/k8s/cluster';
 import ViewButton from './ViewButton';
 
-const { mockActivityClose, mockActivityLaunch, mockFetchLatestKubeObject } = vi.hoisted(() => ({
-  mockActivityClose: vi.fn(),
-  mockActivityLaunch: vi.fn(),
-  mockFetchLatestKubeObject: vi.fn(),
+const { mockActivityClose, mockActivityLaunch, mockFetchLatestKubeObject, mockEnqueueSnackbar } =
+  vi.hoisted(() => ({
+    mockActivityClose: vi.fn(),
+    mockActivityLaunch: vi.fn(),
+    mockFetchLatestKubeObject: vi.fn(),
+    mockEnqueueSnackbar: vi.fn(),
+  }));
+
+const { mockUnverifiedNamespaces } = vi.hoisted(() => ({
+  mockUnverifiedNamespaces: new WeakSet<object>(),
 }));
+
+vi.mock('../../../lib/k8s/api/v2/useKubeObjectList', () => ({
+  isUnverifiedNamespace: (item: object) => mockUnverifiedNamespaces.has(item),
+}));
+
+vi.mock('notistack', () => ({ useSnackbar: () => ({ enqueueSnackbar: mockEnqueueSnackbar }) }));
 
 vi.mock('../../activity/Activity', () => ({
   Activity: {
@@ -71,6 +83,7 @@ const latestItem = {
 
 describe('ViewButton', () => {
   beforeEach(() => {
+    mockEnqueueSnackbar.mockReset();
     mockActivityClose.mockReset();
     mockActivityLaunch.mockReset();
     mockFetchLatestKubeObject.mockReset();
@@ -152,6 +165,67 @@ describe('ViewButton', () => {
       expect(mockActivityLaunch).toHaveBeenCalledTimes(1);
     });
     consoleError.mockRestore();
+  });
+
+  it.each([0, 2])(
+    'does not view a partial Secret with %i keys after a failed fetch',
+    async dataCount => {
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      mockFetchLatestKubeObject.mockRejectedValue({ status: 403 });
+      const partialSecret = {
+        ...item,
+        kind: 'Secret',
+        jsonData: { ...item.jsonData, data: {}, dataCount },
+      } as KubeObject;
+      render(<ViewButton item={partialSecret} />);
+      fireEvent.click(screen.getByRole('button', { name: 'View' }));
+      await waitFor(() => expect(mockEnqueueSnackbar).toHaveBeenCalled());
+      expect(mockActivityLaunch).not.toHaveBeenCalled();
+      consoleError.mockRestore();
+    }
+  );
+
+  it('does not view a namespace placeholder after a failed fetch', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockFetchLatestKubeObject.mockRejectedValue({ status: 403 });
+    const placeholder = {
+      cluster: 'test-cluster',
+      jsonData: { kind: 'Namespace', apiVersion: 'v1', metadata: { name: 'forbidden' } },
+      kind: 'Namespace',
+      metadata: { name: 'forbidden' },
+    } as unknown as KubeObject;
+    mockUnverifiedNamespaces.add(placeholder);
+    render(<ViewButton item={placeholder} />);
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    await waitFor(() =>
+      expect(mockEnqueueSnackbar).toHaveBeenCalledWith(expect.any(String), { variant: 'error' })
+    );
+    expect(mockActivityLaunch).not.toHaveBeenCalled();
+    consoleError.mockRestore();
+  });
+
+  it('opens namespace placeholders without a uid under separate activities', async () => {
+    const placeholders = ['first', 'second'].map(
+      name =>
+        ({
+          cluster: 'test-cluster',
+          jsonData: { kind: 'Namespace', apiVersion: 'v1', metadata: { name } },
+          kind: 'Namespace',
+          metadata: { name },
+        } as unknown as KubeObject)
+    );
+    mockFetchLatestKubeObject.mockImplementation(async (placeholder: KubeObject) => placeholder);
+
+    const view = render(<ViewButton item={placeholders[0]} />);
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    await waitFor(() => expect(mockActivityLaunch).toHaveBeenCalledTimes(1));
+    view.rerender(<ViewButton item={placeholders[1]} />);
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
+    await waitFor(() => expect(mockActivityLaunch).toHaveBeenCalledTimes(2));
+
+    const ids = mockActivityLaunch.mock.calls.map(([activity]) => activity.id);
+    expect(ids[0]).not.toBe(ids[1]);
+    expect(ids).not.toContain('yaml-undefined');
   });
 
   it('ignores a stale successful request', async () => {

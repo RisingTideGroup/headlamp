@@ -21,6 +21,7 @@ import {
   filterPod,
   getMaxContainerCpuLimitPercent,
   getMaxContainerMemoryLimitPercent,
+  getPodStatusFilterValues,
   makePodStatusLabel,
   PodListRenderer,
   resourceCellValue,
@@ -40,6 +41,10 @@ const { mockTranslation, listViewProps } = vi.hoisted(() => ({
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: mockTranslation }),
   initReactI18next: { type: '3rdParty', init: () => {} },
+}));
+
+vi.mock('@iconify/react', () => ({
+  Icon: (props: any) => <span data-icon={props.icon} style={props.style} />,
 }));
 
 vi.mock('../../lib/k8s/pod', () => ({
@@ -72,6 +77,18 @@ vi.mock('../common/Resource/ResourceTable', () => ({
 }));
 
 describe('PodListRenderer', () => {
+  it('preserves incomplete snapshot state for derived empty pod rows', () => {
+    const error = new Error('initial pod LIST failed') as any;
+
+    render(
+      <PodListRenderer pods={[]} metrics={null} errors={[error]} hasCompleteSnapshot={false} />
+    );
+
+    expect(listViewProps.current.data).toEqual([]);
+    expect(listViewProps.current.errors).toEqual([error]);
+    expect(listViewProps.current.hasCompleteSnapshot).toBe(false);
+  });
+
   it('shows loaded counts and disables load more while a page is loading', async () => {
     let finishLoading!: () => void;
     const onLoadMore = vi.fn(() => new Promise<void>(resolve => (finishLoading = resolve)));
@@ -524,6 +541,58 @@ describe('PodListRenderer resource columns', () => {
     expect(memory.sort(small, large)).toBeLessThan(0);
     expect(cpu.sort(small, large)).toBeLessThan(0);
   });
+
+  it('does not crash when PodMetrics omits containers', () => {
+    const pod = makePod('web');
+    const metric = {
+      ...makeMetrics('web', ['40m', '40Mi'], ['60m', '60Mi']),
+      jsonData: {},
+    } as any;
+    const { cpu, memory } = renderColumns([pod], [metric]);
+
+    expect(() => cpu.getValue(pod)).not.toThrow();
+    expect(() => memory.getValue(pod)).not.toThrow();
+    expect(() => cpu.render(pod)).not.toThrow();
+    expect(() => memory.render(pod)).not.toThrow();
+    expect(cpu.sort(pod, pod)).toBe(0);
+    expect(memory.sort(pod, pod)).toBe(0);
+  });
+
+  it('does not crash when a container metric omits usage', () => {
+    const pod = makePod('web');
+    const metric = {
+      ...makeMetrics('web', ['40m', '40Mi'], ['60m', '60Mi']),
+      jsonData: {
+        containers: [{ name: 'app', usage: { cpu: '40m', memory: '40Mi' } }, { name: 'sidecar' }],
+      },
+    } as any;
+    const { cpu, memory } = renderColumns([pod], [metric]);
+
+    expect(() => cpu.getValue(pod)).not.toThrow();
+    expect(() => memory.getValue(pod)).not.toThrow();
+    expect(() => cpu.render(pod)).not.toThrow();
+    expect(() => memory.render(pod)).not.toThrow();
+  });
+
+  it('does not crash when pod.spec.containers is missing', () => {
+    const pod = {
+      cluster: 'test',
+      getName: () => 'web',
+      getNamespace: () => 'default',
+      spec: {},
+    } as unknown as Pod;
+    const { cpu, memory } = renderColumns(
+      [pod],
+      [makeMetrics('web', ['40m', '40Mi'], ['60m', '60Mi'])]
+    );
+
+    expect(() => cpu.getValue(pod)).not.toThrow();
+    expect(() => memory.getValue(pod)).not.toThrow();
+    expect(() => cpu.render(pod)).not.toThrow();
+    expect(() => memory.render(pod)).not.toThrow();
+    expect(cpu.getValue(pod)).toContain(':0');
+    expect(memory.getValue(pod)).toContain(':0');
+  });
 });
 
 describe('resourceCellValue', () => {
@@ -541,22 +610,147 @@ describe('resourceCellValue', () => {
 });
 
 describe('PodListRenderer status column', () => {
-  it('makes the supplemental OOMKilled status searchable', () => {
-    const pod = {
+  function makeStatusPod(
+    name: string,
+    {
+      phase = 'Running',
+      reason = 'Running',
+      ready = 'True',
+      oomKilled = false,
+    }: { phase?: string; reason?: string; ready?: string; oomKilled?: boolean } = {}
+  ) {
+    return {
       cluster: 'test',
-      getName: () => 'web',
+      getName: () => name,
       getNamespace: () => 'default',
-      getDetailedStatus: () => ({ reason: 'CrashLoopBackOff', message: 'Back-off restarting' }),
+      getDetailedStatus: () => ({ reason, message: '' }),
       spec: { containers: [{ name: 'app' }] },
       status: {
-        phase: 'Running',
-        containerStatuses: [{ lastState: { terminated: { reason: 'OOMKilled' } } }],
+        phase,
+        conditions: ready ? [{ type: 'Ready', status: ready }] : [],
+        containerStatuses: oomKilled
+          ? [{ lastState: { terminated: { reason: 'OOMKilled' } } }]
+          : [],
       },
     } as unknown as Pod;
+  }
+
+  it('makes the supplemental OOMKilled status searchable', () => {
+    const pod = makeStatusPod('web', { reason: 'CrashLoopBackOff', oomKilled: true });
 
     render(<PodListRenderer pods={[pod]} metrics={null} hideCreateButton />);
     const status = listViewProps.current.columns.find((column: any) => column.id === 'status');
 
     expect(status.getValue(pod)).toContain('OOMKilled');
+  });
+
+  it('exposes clean human-readable status values via getUniqueValues without eager filterSelectOptions', () => {
+    const readyPod = makeStatusPod('ready', { reason: 'Running', ready: 'True' });
+    const notReadyPod = makeStatusPod('not-ready', { reason: 'Running', ready: 'False' });
+    const oomPod = makeStatusPod('oom', { reason: 'Running', ready: 'True', oomKilled: true });
+    const pendingPod = makeStatusPod('pending', { phase: 'Pending', reason: 'Pending', ready: '' });
+
+    render(
+      <PodListRenderer
+        pods={[readyPod, notReadyPod, oomPod, pendingPod]}
+        metrics={null}
+        hideCreateButton
+      />
+    );
+    const status = listViewProps.current.columns.find((column: any) => column.id === 'status');
+
+    expect(status.filterSelectOptions).toBeUndefined();
+    expect(status.getUniqueValues(readyPod)).toEqual(['Running']);
+    expect(status.getUniqueValues(notReadyPod)).toEqual(['Running']);
+    expect(status.getUniqueValues(oomPod)).toEqual(['Running', 'OOMKilled']);
+    expect(status.getUniqueValues(pendingPod)).toEqual(['Pending']);
+  });
+
+  it('filters pods by selected status labels including supplemental OOMKilled', () => {
+    const readyPod = makeStatusPod('ready', { reason: 'Running', ready: 'True' });
+    const notReadyPod = makeStatusPod('not-ready', { reason: 'Running', ready: 'False' });
+    const oomPod = makeStatusPod('oom', { reason: 'Running', ready: 'True', oomKilled: true });
+    const pendingPod = makeStatusPod('pending', { phase: 'Pending', reason: 'Pending', ready: '' });
+
+    render(
+      <PodListRenderer
+        pods={[readyPod, notReadyPod, oomPod, pendingPod]}
+        metrics={null}
+        hideCreateButton
+      />
+    );
+    const status = listViewProps.current.columns.find((column: any) => column.id === 'status');
+    const matches = (pod: Pod, selected: string[]) =>
+      status.filterFn({ original: pod }, 'status', selected);
+
+    expect(matches(readyPod, ['Running'])).toBe(true);
+    expect(matches(notReadyPod, ['Running'])).toBe(true);
+    expect(matches(oomPod, ['Running'])).toBe(true);
+    expect(matches(pendingPod, ['Running'])).toBe(false);
+
+    expect(matches(oomPod, ['OOMKilled'])).toBe(true);
+    expect(matches(readyPod, ['OOMKilled'])).toBe(false);
+
+    expect(matches(pendingPod, ['Pending', 'OOMKilled'])).toBe(true);
+    expect(matches(oomPod, ['Pending', 'OOMKilled'])).toBe(true);
+    expect(matches(readyPod, ['Pending', 'OOMKilled'])).toBe(false);
+
+    expect(matches(pendingPod, [])).toBe(true);
+  });
+
+  it('does not duplicate OOMKilled when the detailed reason already ends with OOMKilled', () => {
+    const initOomPod = makeStatusPod('init-oom', {
+      phase: 'Pending',
+      reason: 'Init:OOMKilled',
+      oomKilled: true,
+    });
+    expect(getPodStatusFilterValues(initOomPod)).toEqual(['Init:OOMKilled']);
+  });
+});
+
+describe('makePodStatusLabel container indicators', () => {
+  function podWithTerminatedContainer(terminated: { exitCode: number; reason?: string }) {
+    return {
+      status: {
+        phase: 'Running',
+        conditions: [],
+        containerStatuses: [{ name: 'app', restartCount: 0, state: { terminated } }],
+      },
+      getDetailedStatus: () => ({ reason: 'Terminated', message: '' }),
+    } as unknown as Pod;
+  }
+
+  function renderIndicatorColor(pod: Pod) {
+    const { container } = render(<>{makePodStatusLabel(pod, true, mockTranslation as any)}</>);
+    const indicators = Array.from(
+      container.querySelectorAll('[data-icon="mdi:circle"]')
+    ) as HTMLElement[];
+    return indicators.map(el => el.style.color);
+  }
+
+  it.each([
+    ['OOMKilled', 137],
+    ['Error', 1],
+    ['ContainerCannotRun', 128],
+    [undefined, 2],
+  ])(
+    'shows a red indicator for a container terminated with reason %s, exit code %i',
+    (reason, exitCode) => {
+      expect(renderIndicatorColor(podWithTerminatedContainer({ reason, exitCode }))).toEqual([
+        'red',
+      ]);
+    }
+  );
+
+  it('keeps a red indicator for reason Error even with exit code 0', () => {
+    expect(
+      renderIndicatorColor(podWithTerminatedContainer({ reason: 'Error', exitCode: 0 }))
+    ).toEqual(['red']);
+  });
+
+  it('shows a green indicator for a container that completed with exit code 0', () => {
+    expect(
+      renderIndicatorColor(podWithTerminatedContainer({ reason: 'Completed', exitCode: 0 }))
+    ).toEqual(['green']);
   });
 });

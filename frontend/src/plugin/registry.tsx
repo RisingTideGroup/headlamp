@@ -605,6 +605,7 @@ export function registerAppBarAction(
 ) {
   if (isProcessor(headerAction)) {
     store.dispatch(setAppBarActionsProcessor(headerAction as AppBarActionsProcessor));
+    return;
   }
   store.dispatch(setAppBarAction(headerAction as AppBarAction));
 }
@@ -955,8 +956,21 @@ export function registerClusterProviderMenuItem(item: MenuItemComponent) {
 /**
  * Register a new cluster status component.
  *
- * @param item - The component to add to the cluster status.
- * Item is a function/component and its props are cluster and error.
+ * Registered callbacks are tried in registration order for each cluster row;
+ * the first one that returns a React element is shown. Return `null` to let
+ * the next registered callback (and finally Headlamp's default status) handle
+ * the cluster. Each callback is called as a plain function inside its own
+ * component, so it may use hooks. It must be a function: a class component,
+ * `React.memo` or `defaultProps` will not work.
+ *
+ * Each callback also gets `defaultStatus`: what the cell would show if it
+ * returned `null`. That is the status from the next callback that handles
+ * the cluster, or Headlamp's own status (with its Connect action) if no later
+ * callback does. Render it to add to the status instead of replacing it. The
+ * Status column still sorts and filters by Headlamp's own status value, not
+ * by what a callback renders.
+ *
+ * @param item - The component to register. Receives `{ cluster, error, defaultStatus }` props.
  *
  * @example
  * ```tsx
@@ -967,6 +981,22 @@ export function registerClusterProviderMenuItem(item: MenuItemComponent) {
  *     return null;
  *   }
  *   return <ClusterStatus cluster={cluster} error={error} />;
+ * });
+ * ```
+ *
+ * @example
+ * ```tsx
+ * // Add a marker in front of the status Headlamp would show.
+ * registerClusterStatus(({ cluster, defaultStatus }) => {
+ *   if (!isPrivate(cluster)) {
+ *     return null;
+ *   }
+ *   return (
+ *     <Box display="flex" alignItems="center" gap={0.5}>
+ *       <Icon icon="mdi:lock" aria-label="Private cluster" />
+ *       {defaultStatus}
+ *     </Box>
+ *   );
  * });
  * ```
  */

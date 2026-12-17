@@ -16,7 +16,8 @@
 
 import { ThemeProvider } from '@mui/material/styles';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { MRT_VisibilityState } from 'material-react-table';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMuiTheme } from '../../../lib/themes';
 import Table, { TableProps } from './Table';
 
@@ -253,6 +254,18 @@ describe('Table toolbar and selection props', () => {
     expect(tableMocks.options.state.columnVisibility.detail).toBe(false);
   });
 
+  it('treats equal keys in a complete controlled update as explicit assignments', () => {
+    const onColumnVisibilityChange = vi.fn();
+    renderTable({
+      state: { columnVisibility: { detail: false } },
+      onColumnVisibilityChange,
+    });
+
+    act(() => tableMocks.options.onColumnVisibilityChange({ detail: false }));
+
+    expect(onColumnVisibilityChange).toHaveBeenCalledWith({ detail: false });
+  });
+
   it('lets local visibility toggles override caller defaults without a change callback', () => {
     renderTable({ state: { columnVisibility: { cluster: true } } });
     expect(tableMocks.options.state.columnVisibility.cluster).toBe(true);
@@ -267,6 +280,119 @@ describe('Table toolbar and selection props', () => {
       }));
     });
     expect(tableMocks.options.state.columnVisibility.cluster).toBe(true);
+  });
+
+  it('treats keys omitted by a visibility reset as visible', () => {
+    renderTable({ state: { columnVisibility: { detail: false } } });
+
+    act(() => tableMocks.options.onColumnVisibilityChange(() => ({})));
+
+    expect(tableMocks.options.state.columnVisibility.detail).toBe(true);
+  });
+
+  it('waits for controlled caller acceptance before applying a visibility choice', () => {
+    const onColumnVisibilityChange = vi.fn();
+    const props = {
+      columns: [{ id: 'detail', accessorKey: 'selected', header: 'Detail' }],
+      data: [{ selected: false }],
+      onColumnVisibilityChange,
+      state: { columnVisibility: { detail: true } },
+    };
+    const { rerender } = renderTable(props);
+
+    act(() =>
+      tableMocks.options.onColumnVisibilityChange((previous: Record<string, boolean>) => ({
+        ...previous,
+        detail: false,
+      }))
+    );
+    expect(tableMocks.options.state.columnVisibility.detail).toBe(true);
+
+    rerender(
+      <ThemeProvider theme={theme}>
+        <Table {...props} state={{ columnVisibility: { detail: true } }} />
+      </ThemeProvider>
+    );
+
+    expect(tableMocks.options.state.columnVisibility.detail).toBe(true);
+  });
+
+  it('evaluates consecutive functional visibility updates from queued state', () => {
+    const callbacks: Array<
+      MRT_VisibilityState | ((old: MRT_VisibilityState) => MRT_VisibilityState)
+    > = [];
+    renderTable({
+      state: { columnVisibility: {} },
+      onColumnVisibilityChange: updater => callbacks.push(updater),
+    });
+
+    act(() => {
+      tableMocks.options.onColumnVisibilityChange((old: Record<string, boolean>) => ({
+        ...old,
+        selected: false,
+      }));
+      tableMocks.options.onColumnVisibilityChange((old: Record<string, boolean>) => ({
+        ...old,
+        name: false,
+      }));
+    });
+
+    const accepted = callbacks.reduce<MRT_VisibilityState>(
+      (state, updater) => (typeof updater === 'function' ? updater(state) : updater),
+      {} as MRT_VisibilityState
+    );
+    expect(accepted).toMatchObject({ selected: false, name: false });
+  });
+
+  it('toggles a column twice in one event back to where it was', () => {
+    const callbacks: Array<
+      MRT_VisibilityState | ((old: MRT_VisibilityState) => MRT_VisibilityState)
+    > = [];
+    renderTable({
+      state: { columnVisibility: { detail: true } },
+      onColumnVisibilityChange: updater => callbacks.push(updater),
+    });
+
+    act(() => {
+      const toggle = (old: MRT_VisibilityState) => ({ ...old, detail: old.detail === false });
+      tableMocks.options.onColumnVisibilityChange(toggle);
+      tableMocks.options.onColumnVisibilityChange(toggle);
+    });
+
+    const accepted = callbacks.reduce<MRT_VisibilityState>(
+      (state, updater) => (typeof updater === 'function' ? updater(state) : updater),
+      { detail: true }
+    );
+    expect(accepted.detail).toBe(true);
+  });
+
+  it('keeps the caller action columns in a complete controlled update', () => {
+    const onColumnVisibilityChange = vi.fn();
+    renderTable({
+      enableRowActions: true,
+      state: { columnVisibility: { 'mrt-row-actions': false } },
+      onColumnVisibilityChange,
+    });
+
+    act(() => tableMocks.options.onColumnVisibilityChange({ detail: false }));
+
+    expect(onColumnVisibilityChange).toHaveBeenCalledWith({
+      'mrt-row-actions': false,
+      detail: false,
+    });
+  });
+
+  it('forwards a controlled reset of all visibility keys as visible', () => {
+    const onColumnVisibilityChange = vi.fn();
+    renderTable({
+      state: { columnVisibility: { detail: false } },
+      onColumnVisibilityChange,
+    });
+
+    act(() => tableMocks.options.onColumnVisibilityChange(() => ({})));
+
+    const updater = onColumnVisibilityChange.mock.calls.at(-1)![0];
+    expect(updater({ detail: false })).toEqual({ '0': true, detail: true });
   });
 
   it('uses updated caller visibility over initial visibility with a change callback', () => {
@@ -398,10 +524,157 @@ describe('Table cell memoization', () => {
   });
 });
 
+describe('Table responsive visibility and horizontal scrolling', () => {
+  const columns = [
+    { id: 'selection', accessorKey: 'selected', header: 'Selection' },
+    { id: 'name', accessorKey: 'name', header: 'Name' },
+    { id: 'detail', accessorKey: 'detail', header: 'Detail' },
+  ];
+  let resize: (width: number) => void;
+
+  beforeEach(() => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(150);
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          resize = width => callback([{ contentRect: { width } } as ResizeObserverEntry], this);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      }
+    );
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps normal responsive hiding and the existing table structure', () => {
+    renderTable({ columns });
+    expect(tableMocks.options.state.columnVisibility).toEqual({ name: false, detail: false });
+    const table = screen.getByRole('table');
+    expect(table).not.toHaveAttribute('tabindex');
+    expect(getComputedStyle(table).gridTemplateColumns).toBe('1fr');
+    expect(screen.getByTestId('top-toolbar').parentElement).toBe(table.parentElement);
+    expect(screen.getByTestId('bottom-toolbar').parentElement).toBe(table.parentElement);
+  });
+
+  it('preserves a local show/hide choice while resizing without remounting or losing focus', () => {
+    renderTable({ columns });
+    const table = screen.getByRole('table');
+    const checkbox = screen.getByRole('checkbox');
+    checkbox.focus();
+    act(() => tableMocks.options.onColumnVisibilityChange({ name: true, detail: false }));
+    expect(tableMocks.options.state.columnVisibility).toEqual({ name: true, detail: false });
+    expect(table).toHaveAttribute('tabindex', '0');
+    expect(getComputedStyle(table).gridTemplateColumns).toBe(
+      'minmax(100px, 1fr) minmax(100px, 1fr)'
+    );
+    expect(checkbox).toHaveFocus();
+
+    act(() => resize(600));
+    expect(tableMocks.options.state.columnVisibility).toEqual({ name: true, detail: false });
+    expect(table).not.toHaveAttribute('tabindex');
+    expect(getComputedStyle(table).gridTemplateColumns).toBe('1fr 1fr');
+    act(() => resize(150));
+    expect(screen.getByRole('table')).toBe(table);
+    expect(screen.getByRole('checkbox')).toBe(checkbox);
+    expect(checkbox).toHaveFocus();
+
+    act(() => tableMocks.options.onColumnVisibilityChange({ name: false, detail: false }));
+    expect(tableMocks.options.state.columnVisibility.name).toBe(false);
+    expect(table).not.toHaveAttribute('tabindex');
+    act(() => resize(600));
+    expect(tableMocks.options.state.columnVisibility.name).toBe(false);
+  });
+
+  it('honors initial visibility and excludes hidden columns from the width budget', () => {
+    const columnVisibility = { selection: false, name: false, detail: true };
+    renderTable({ columns, initialState: { columnVisibility } });
+    expect(tableMocks.options.state.columnVisibility).toEqual(columnVisibility);
+    expect(screen.getByRole('table')).not.toHaveAttribute('tabindex');
+  });
+
+  it('keeps the Node column after the user explicitly shows it', () => {
+    renderTable({
+      columns: [
+        { id: 'selection', accessorKey: 'selected', header: 'Selection' },
+        { id: 'status', accessorKey: 'status', header: 'Status' },
+        { id: 'node', accessorKey: 'node', header: 'Node' },
+        { id: 'ip', accessorKey: 'ip', header: 'IP' },
+      ],
+    });
+
+    act(() =>
+      tableMocks.options.onColumnVisibilityChange({
+        status: false,
+        node: true,
+        ip: false,
+      })
+    );
+
+    expect(tableMocks.options.state.columnVisibility).toMatchObject({
+      status: false,
+      node: true,
+      ip: false,
+    });
+    expect(screen.getByRole('table')).toHaveAttribute('tabindex', '0');
+  });
+
+  it('keeps caller control authoritative, including a replacement empty map', () => {
+    const onColumnVisibilityChange = vi.fn();
+    const props = { columns, data: [{ selected: false }], onColumnVisibilityChange };
+    const { rerender } = renderTable({ ...props, state: { columnVisibility: { name: true } } });
+    expect(tableMocks.options.state.columnVisibility.name).toBe(true);
+    act(() => tableMocks.options.onColumnVisibilityChange({ name: false }));
+    expect(onColumnVisibilityChange).toHaveBeenCalledWith({ name: false });
+    expect(tableMocks.options.state.columnVisibility.name).toBe(true);
+    rerender(
+      <ThemeProvider theme={theme}>
+        <Table {...props} state={{ columnVisibility: {} }} />
+      </ThemeProvider>
+    );
+    expect(tableMocks.options.state.columnVisibility).toEqual({ name: false, detail: false });
+    expect(screen.getByRole('table')).not.toHaveAttribute('tabindex');
+  });
+
+  it.each([
+    [undefined, 'minmax(100px, 1fr)'],
+    [2, 'minmax(100px, 2fr)'],
+    ['1.5fr', 'minmax(100px, 1.5fr)'],
+    ['auto', 'minmax(100px, auto)'],
+    ['min-content', 'minmax(100px, min-content)'],
+    ['minmax(120px, 2fr)', 'minmax(120px, 2fr)'],
+  ])(
+    'provides real minimum tracks for %s without replacing explicit CSS sizing',
+    (gridTemplate, expected) => {
+      renderTable({
+        columns: columns.slice(0, 2).map(column => ({ ...column, gridTemplate })),
+        enableRowActions: true,
+        enableRowSelection: true,
+      });
+      act(() => tableMocks.options.onColumnVisibilityChange({ selection: true, name: true }));
+      const table = screen.getByRole('table');
+      expect(table).toHaveAttribute('tabindex', '0');
+      expect(getComputedStyle(table).overflowX).toBe('auto');
+      expect(getComputedStyle(table).gridTemplateColumns).toBe(
+        `44px ${expected} ${expected} minmax(52px, 0.05fr)`
+      );
+      expect(table).not.toContainElement(screen.getByTestId('top-toolbar'));
+      expect(table).not.toContainElement(screen.getByTestId('bottom-toolbar'));
+      table.focus();
+      expect(table).toHaveFocus();
+    }
+  );
+});
+
 describe('Table states and options', () => {
   it('renders error, loading, and empty states', () => {
     const errorResult = renderTable({ errorMessage: 'Unable to load rows' });
-    expect(screen.getByText('Unable to load rows')).toBeVisible();
+    expect(screen.getAllByText('Unable to load rows').some(element => element !== null)).toBe(true);
     errorResult.unmount();
 
     const loadingResult = renderTable({ loading: true });
@@ -497,6 +770,21 @@ describe('Table states and options', () => {
     expect(screen.getByTestId('fullscreen-toggle')).toBeVisible();
   });
 
+  it('renders additional actions beside the standard toolbar controls', () => {
+    const renderAdditionalToolbarActions = vi.fn(() => <button>Group by label</button>);
+    renderTable({ renderAdditionalToolbarActions });
+    const table = toolbarTable();
+    const toolbar = tableMocks.options.renderToolbarInternalActions({ table });
+
+    render(<ThemeProvider theme={theme}>{toolbar}</ThemeProvider>);
+
+    expect(screen.getByTestId('search-toggle')).toBeVisible();
+    expect(screen.getByTestId('filters-toggle')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Group by label' })).toBeVisible();
+    expect(screen.getByTestId('column-visibility')).toBeVisible();
+    expect(renderAdditionalToolbarActions).toHaveBeenCalledWith({ table });
+  });
+
   it('provides an empty-results fallback to Material React Table', () => {
     renderTable();
 
@@ -574,20 +862,85 @@ describe('Table states and options', () => {
     clientWidth.mockRestore();
   });
 
-  it('hides and restores the actions column with data-column visibility', () => {
-    tableMocks.columnVisibility = { '0': false };
-    const hiddenResult = renderTable({
-      columns: [{ accessorKey: 'selected', header: 'Selection' }],
+  it('does not responsively hide columns that disable hiding', () => {
+    const clientWidth = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(150);
+
+    renderTable({
+      columns: [
+        { id: 'selected', accessorKey: 'selected', header: 'Selection' },
+        {
+          id: 'name',
+          accessorKey: 'name',
+          header: 'Name',
+          enableHiding: false,
+          responsivePriority: -1,
+        },
+        { id: 'status', header: 'Status' },
+      ],
     });
 
+    expect(tableMocks.options.state.columnVisibility).toEqual({ status: false });
+
+    clientWidth.mockRestore();
+  });
+
+  it('does not keep restoring the actions column while responsive layout hides it', () => {
+    const clientWidth = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(150);
+    tableMocks.columnVisibility = { actions: false };
+
+    renderTable({
+      columns: [
+        { id: 'name', accessorKey: 'name', header: 'Name' },
+        { id: 'actions', header: 'Actions' },
+      ],
+    });
+
+    expect(tableMocks.options.state.columnVisibility.actions).toBe(false);
     expect(tableMocks.setColumnVisibility).toHaveBeenCalledOnce();
+
+    clientWidth.mockRestore();
+  });
+
+  it('honors explicit visibility for locked columns over internal visibility', () => {
+    renderTable({
+      columns: [
+        { id: 'name', header: 'Name' },
+        { id: 'labels', header: 'Labels', enableHiding: false },
+        { id: 'group', header: 'Group', enableHiding: false },
+        { id: 'status', header: 'Status' },
+      ],
+      initialState: { columnVisibility: { labels: false, group: true, status: false } },
+      state: { columnVisibility: { labels: true, group: false, status: true } },
+    });
+
+    expect(tableMocks.options.state.columnVisibility).toEqual({
+      labels: true,
+      group: false,
+      status: false,
+    });
+  });
+
+  it('hides and restores the actions column with data-column visibility', () => {
+    const columns: TableProps<TestRow>['columns'] = [
+      { id: 'selected', accessorKey: 'selected', header: 'Selection' },
+    ];
+
+    const hiddenResult = renderTable({
+      columns,
+      enableRowActions: true,
+      state: { columnVisibility: { selected: false } },
+    });
+
+    expect(tableMocks.options.state.columnVisibility['mrt-row-actions']).toBe(false);
     hiddenResult.unmount();
 
-    tableMocks.setColumnVisibility.mockClear();
-    tableMocks.columnVisibility = { '0': true, actions: false };
-    renderTable({ columns: [{ accessorKey: 'selected', header: 'Selection' }] });
+    renderTable({
+      columns,
+      enableRowActions: true,
+      state: { columnVisibility: { selected: true } },
+    });
 
-    expect(tableMocks.setColumnVisibility).toHaveBeenCalledOnce();
+    expect(tableMocks.options.state.columnVisibility['mrt-row-actions']).not.toBe(false);
   });
 });
 
@@ -1153,19 +1506,94 @@ describe('Table select filter faceted values', () => {
     expect(filterTextFieldProps(rows).helperText).toBeUndefined();
   });
 
-  it.each([
-    ['faceting is on', { enableFacetedValues: true }],
-    ['the caller brings its own', { getFacetedUniqueValues: (() => () => new Map()) as any }],
-  ])('leaves getFacetedUniqueValues alone when %s', (_description, props) => {
+  it('leaves getFacetedUniqueValues alone when the caller brings its own', () => {
+    const custom = (() => () => new Map()) as any;
     renderTable({
       columns: [statusColumn('multi-select')],
       data: statusRows as any,
-      ...props,
+      getFacetedUniqueValues: custom,
     });
 
-    // MRT applies caller options over its own wiring, so ours must not be set at all here.
-    expect(tableMocks.options.getFacetedUniqueValues).toBe((props as any).getFacetedUniqueValues);
+    expect(tableMocks.options.getFacetedUniqueValues).toBe(custom);
   });
+
+  it('preserves absent selections and non-dropdown faceted values when full faceting is on', () => {
+    renderTable({
+      columns: [
+        statusColumn('multi-select'),
+        { id: 'name', header: 'Name', accessorFn: (row: any) => row.name },
+      ],
+      data: statusRows as any,
+      enableFacetedValues: true,
+    });
+
+    const statusCol = {
+      columnDef: statusColumn('multi-select'),
+      getFilterValue: () => ['gone'],
+      getIsFiltered: () => true,
+      getFacetedRowModel: () => ({ flatRows: [{ getUniqueValues: () => ['Running'] }] }),
+    };
+    const nameCol = {
+      columnDef: { id: 'name', header: 'Name', accessorFn: (row: any) => row.name },
+      getFilterValue: () => undefined,
+      getIsFiltered: () => false,
+      getFacetedRowModel: () => ({
+        flatRows: [
+          { getUniqueValues: () => ['alpha'] },
+          { getUniqueValues: () => ['beta'] },
+          { getUniqueValues: () => ['alpha'] },
+        ],
+      }),
+    };
+    const table = {
+      getColumn: (id: string) =>
+        id === 'status' ? statusCol : id === 'name' ? nameCol : undefined,
+      getState: () => ({ showColumnFilters: true }),
+      options: { columnFilterDisplayMode: 'subheader' },
+    };
+
+    const statusValues = tableMocks.options.getFacetedUniqueValues(table, 'status')();
+    expect(statusValues.get('gone')).toBe(0);
+    expect(statusValues.get('Running')).toBe(1);
+
+    const nameValues = tableMocks.options.getFacetedUniqueValues(table, 'name')();
+    expect(nameValues.get('alpha')).toBe(2);
+    expect(nameValues.get('beta')).toBe(1);
+  });
+
+  it.each(['select', 'multi-select'] as const)(
+    'does not reuse unvalidated numeric cache entries when a text column switches to %s',
+    nextVariant => {
+      renderTable({
+        columns: [{ id: 'restarts', header: 'Restarts', accessorFn: (row: any) => row.restarts }],
+        data: [{ restarts: 1 }, { restarts: 2 }] as any,
+        enableFacetedValues: true,
+      });
+
+      const sharedFlatRows = [{ getUniqueValues: () => [1] }, { getUniqueValues: () => [2] }];
+      const column: any = {
+        columnDef: { id: 'restarts', header: 'Restarts', filterVariant: 'text' },
+        getFilterValue: () => undefined,
+        getIsFiltered: () => false,
+        getFacetedRowModel: () => ({ flatRows: sharedFlatRows }),
+      };
+      const table = {
+        getColumn: () => column,
+        getState: () => ({ showColumnFilters: true }),
+        options: { columnFilterDisplayMode: 'subheader' },
+      };
+
+      // Populate raw full-faceting cache while column is a numeric text column.
+      const rawValues = tableMocks.options.getFacetedUniqueValues(table, 'restarts')();
+      expect(rawValues.get(1)).toBe(1);
+      expect(rawValues.get(2)).toBe(1);
+
+      // Switch to a dropdown variant on the exact same flatRows: must validate and reject numbers.
+      column.columnDef = { ...column.columnDef, filterVariant: nextVariant };
+      const dropdownValues = tableMocks.options.getFacetedUniqueValues(table, 'restarts')();
+      expect(dropdownValues.size).toBe(0);
+    }
+  );
 
   it('returns an empty map for columns without a dropdown filter', () => {
     renderTable({

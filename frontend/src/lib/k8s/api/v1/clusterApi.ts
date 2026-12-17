@@ -16,15 +16,17 @@
 
 import { addBackstageAuthHeaders } from '../../../../helpers/addBackstageAuthHeaders';
 import { loadClusterSettings } from '../../../../helpers/clusterSettings';
+import { ClusterTags, getClusterConfigIdentity } from '../../../../helpers/clusterTags';
 import { isDebugVerbose } from '../../../../helpers/debugVerbose';
 import { getHeadlampAPIHeaders } from '../../../../helpers/getHeadlampAPIHeaders';
-import type { ConfigState } from '../../../../redux/configSlice';
+import type { ConfigState, setConfig } from '../../../../redux/configSlice';
 import store from '../../../../redux/stores/store';
 import { storeStatelessClusterKubeconfig } from '../../../../stateless';
 import { deleteClusterKubeconfig } from '../../../../stateless/deleteClusterKubeconfig';
 import { findKubeconfigByClusterName } from '../../../../stateless/findKubeconfigByClusterName';
-import { getUserIdFromLocalStorage } from '../../../../stateless/getUserIdFromLocalStorage';
+import { updateStatelessClusterKubeconfig } from '../../../../stateless/updateStatelessClusterKubeconfig';
 import { getCluster, getSelectedClusters } from '../../../cluster';
+import type { Cluster } from '../../cluster';
 import type { ClusterRequest } from './clusterRequests';
 import { clusterRequest, post, request } from './clusterRequests';
 import { JSON_HEADERS } from './constants';
@@ -33,12 +35,12 @@ import { JSON_HEADERS } from './constants';
  * Test authentication for the given cluster.
  * Will throw an error if the user is not authenticated.
  */
-export async function testAuth(cluster = '', namespace = 'default') {
+export async function testAuth(cluster = '', namespace = 'default', timeout = 5 * 1000) {
   const spec = { namespace };
   const clusterName = cluster || getCluster();
 
   return post('/apis/authorization.k8s.io/v1/selfsubjectrulesreviews', { spec }, false, {
-    timeout: 5 * 1000,
+    timeout,
     cluster: clusterName,
   });
 }
@@ -263,10 +265,12 @@ export function getClusterDefaultNamespace(cluster: string, checkSettings?: bool
  *
  * Note: Currently, the use for the optional clusterID is only for the clusterID for non-dynamic clusters.
  * It is not needed or used for dynamic clusters.
- * @param cluster
- * @param newClusterName
- * @param source
- * @param clusterID
+ * @param cluster - The name of the cluster to rename.
+ * @param newClusterName - The new name for the cluster.
+ * @param source - The source of the cluster, either 'kubeconfig' or 'dynamic_cluster'.
+ * @param clusterID - The ID for a cluster, composed of the kubeconfig path and cluster name.
+ * @returns The updated cluster config: parsed locally for a stateless
+ *   cluster, or the backend's config response otherwise.
  */
 export async function renameCluster(
   /** The name of the cluster to rename */
@@ -278,7 +282,6 @@ export async function renameCluster(
   /** The ID for a cluster, composed of the kubeconfig path and cluster name */
   clusterID?: string
 ) {
-  let stateless = false;
   let kubeconfig;
   let renameURL = `/cluster/${cluster}`;
 
@@ -288,7 +291,17 @@ export async function renameCluster(
     renameURL = `/cluster/${cluster}`;
 
     if (kubeconfig !== null) {
-      stateless = true;
+      await updateStatelessClusterKubeconfig(kubeconfig, newClusterName, cluster);
+      let updatedKubeconfig = await findKubeconfigByClusterName(newClusterName, clusterID);
+      if (updatedKubeconfig === null) {
+        updatedKubeconfig = await findKubeconfigByClusterName(cluster, clusterID);
+      }
+
+      if (updatedKubeconfig === null) {
+        throw new Error('Renamed stateless cluster was not found in local storage');
+      }
+
+      return parseKubeConfig({ kubeconfig: updatedKubeconfig });
     }
   }
 
@@ -301,13 +314,46 @@ export async function renameCluster(
       headers: {
         ...headers,
         ...getHeadlampAPIHeaders(),
-        ...(stateless ? { 'X-HEADLAMP-USER-ID': getUserIdFromLocalStorage() } : {}),
       },
-      body: JSON.stringify({ newClusterName, source, stateless }),
+      body: JSON.stringify({ newClusterName, source, stateless: false }),
     },
     false,
     false
   );
+}
+
+/** Saves Headlamp tags and returns the name-keyed config shape used by Redux. */
+export async function updateClusterTags(
+  cluster: string,
+  tags: ClusterTags,
+  clusterID?: string,
+  server?: string,
+  authType?: string
+) {
+  const submittedIdentities = getClusterConfigIdentity(store.getState().config.clusters);
+  const config: Omit<Parameters<typeof setConfig>[0], 'clusters'> & { clusters: Cluster[] } =
+    await request(
+      `/cluster/${encodeURIComponent(cluster)}/tags`,
+      {
+        method: 'PUT',
+        headers: { ...addBackstageAuthHeaders(JSON_HEADERS), ...getHeadlampAPIHeaders() },
+        body: JSON.stringify({ tags, clusterID, server, authType }),
+      },
+      false,
+      false
+    );
+  const currentClusters = store.getState().config.clusters;
+  if (getClusterConfigIdentity(currentClusters) !== submittedIdentities) {
+    throw new Error('Cluster configuration changed while saving cluster tags');
+  }
+  const clusters: NonNullable<ConfigState['clusters']> = Object.fromEntries(
+    config.clusters.map(entry => {
+      const name: string = entry.meta_data?.extensions?.headlamp_info?.customName || entry.name;
+      const useToken = currentClusters?.[name]?.useToken;
+      return [name, { ...entry, name, ...(useToken !== undefined ? { useToken } : {}) }];
+    })
+  );
+  return { ...config, clusters };
 }
 
 /**

@@ -96,6 +96,8 @@
       "DaemonSet",
       "StatefulSet",
       "Job",
+      "JobSet",
+      "LeaderWorkerSet",
     },
     "LabelListItem": [Function],
     "LabelTextField": [Function],
@@ -219,6 +221,8 @@
         "DaemonSet",
         "StatefulSet",
         "Job",
+        "JobSet",
+        "LeaderWorkerSet",
       },
       "LabelTextField": [Function],
       "LivenessProbes": [Function],
@@ -510,8 +514,10 @@
   "Iconify": "Present",
   "K8s": {
     "ResourceClasses": {
+      "CertificateSigningRequest": [Function],
       "ClusterRole": [Function],
       "ClusterRoleBinding": [Function],
+      "ClusterTrustBundle": [Function],
       "CompositePodGroup": [Function],
       "ConfigMap": [Function],
       "ControllerRevision": [Function],
@@ -564,6 +570,9 @@
       "VolumeAttributesClass": [Function],
       "Workload": [Function],
     },
+    "certificateSigningRequest": {
+      "default": [Function],
+    },
     "cluster": {
       "HEADLAMP_ALLOWED_NAMESPACES": "headlamp.allowed-namespaces",
       "KubeObject": [Function],
@@ -573,6 +582,9 @@
       "default": [Function],
     },
     "clusterRoleBinding": {
+      "default": [Function],
+    },
+    "clusterTrustBundle": {
       "default": [Function],
     },
     "compositePodGroup": {
@@ -607,6 +619,7 @@
       "useEventListForClusters": [Function],
       "useEventWarningList": [Function],
     },
+    "getResourceClass": [Function],
     "getVersion": [Function],
     "ingress": {
       "default": [Function],
@@ -863,6 +876,7 @@
   "clusterAction": [Function],
   "default": [Function],
   "getHeadlampAPIHeaders": [Function],
+  "getPluginTranslation": [Function],
   "registerAddClusterProvider": [Function],
   "registerAppBarAction": [Function],
   "registerAppLogo": [Function],

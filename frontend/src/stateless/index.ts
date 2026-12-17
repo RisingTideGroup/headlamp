@@ -21,8 +21,13 @@ import { request } from '../lib/k8s/api/v1/clusterRequests';
 import { JSON_HEADERS } from '../lib/k8s/api/v1/constants';
 import { Cluster } from '../lib/k8s/cluster';
 import { KubeconfigObject } from '../lib/k8s/kubeconfig';
-import { ConfigState, setStatelessConfig } from '../redux/configSlice';
+import {
+  ConfigState,
+  setStatelessClustersUnavailable,
+  setStatelessConfig,
+} from '../redux/configSlice';
 import store from '../redux/stores/store';
+import { enqueueConfigOperation } from './configOperationQueue';
 import { deleteClusterKubeconfig } from './deleteClusterKubeconfig';
 import { findKubeconfigByClusterName } from './findKubeconfigByClusterName';
 import { getUserIdFromLocalStorage } from './getUserIdFromLocalStorage';
@@ -168,7 +173,7 @@ export function handleDataBaseError(event: DatabaseErrorEvent, reject: (reason?:
  * @throws Error if the kubeconfig is invalid.
  */
 export function storeStatelessClusterKubeconfig(kubeconfig: string): Promise<void> {
-  return new Promise<void>(async (resolve, reject) => {
+  return new Promise<void>((resolve, reject) => {
     const request = indexedDB.open('kubeconfigs', 1) as any;
 
     // The onupgradeneeded event is fired when the database is created for the first time.
@@ -212,7 +217,7 @@ export function storeStatelessClusterKubeconfig(kubeconfig: string): Promise<voi
 
     // The onerror event is fired when the database is opened.
     // This is where you handle errors.
-    request.onerror = handleDataBaseError;
+    request.onerror = (event: DatabaseErrorEvent) => handleDataBaseError(event, reject);
   });
 }
 
@@ -223,25 +228,43 @@ export function storeStatelessClusterKubeconfig(kubeconfig: string): Promise<voi
  * @throws Error if the kubeconfig is invalid.
  */
 export function getStatelessClusterKubeConfigs(): Promise<string[]> {
-  return new Promise<string[]>(async (resolve, reject) => {
-    const request = indexedDB.open('kubeconfigs', 1) as any;
+  return new Promise<string[]>((resolve, reject) => {
+    const request = indexedDB.open('kubeconfigs', 1);
 
     // The onupgradeneeded event is fired when the database is created for the first time.
-    request.onupgradeneeded = handleDatabaseUpgrade;
+    request.onupgradeneeded = (event: Event) => handleDatabaseUpgrade(event as DatabaseEvent);
 
     /** The onsuccess event is fired when the database is opened.
      * This event is where you specify the actions to take when the database is opened.
      * Once the database is opened, it creates a transaction and an object store.
      * It returns all the kubeconfigs from the object store.
      * */
-    request.onsuccess = function handleDatabaseSuccess(event: DatabaseEvent) {
-      const db = event.target ? event.target.result : null;
+    request.onsuccess = function handleDatabaseSuccess() {
+      const db = request.result;
 
       if (db) {
-        const transaction = db.transaction(['kubeconfigStore'], 'readonly');
+        let transaction: IDBTransaction;
+        try {
+          transaction = db.transaction(['kubeconfigStore'], 'readonly');
+        } catch (error) {
+          db.close();
+          console.error(error);
+          reject(error);
+          return;
+        }
         const store = transaction.objectStore('kubeconfigStore');
 
         const kubeconfigs: string[] = [];
+        transaction.oncomplete = () => {
+          db.close();
+          resolve(kubeconfigs);
+        };
+        transaction.onabort = () => {
+          db.close();
+          const error = transaction.error ?? new Error('Failed to read IndexedDB');
+          console.error(error);
+          reject(error);
+        };
 
         /** The onsuccess event is fired when the request has succeeded.
          * This is where you handle the results of the request.
@@ -254,9 +277,6 @@ export function getStatelessClusterKubeConfigs(): Promise<string[]> {
           if (cursor) {
             kubeconfigs.push(cursor.value.kubeconfig);
             cursor.continue();
-          } else {
-            // All kubeconfigs have been retrieved
-            resolve(kubeconfigs);
           }
         };
       } else {
@@ -266,7 +286,7 @@ export function getStatelessClusterKubeConfigs(): Promise<string[]> {
 
     // The onerror event is fired when the database is opened.
     // This is where you handle errors.
-    request.onerror = handleDataBaseError;
+    request.onerror = event => handleDataBaseError(event as DatabaseErrorEvent, reject);
   });
 }
 
@@ -411,19 +431,82 @@ export function isEqualClusterConfigs(
   });
 }
 
+let pendingStatelessRefresh: Promise<void> | undefined;
+// Browser-stored kubeconfigs the store's stateless clusters were last loaded from, or undefined
+// before a successful load
+let loadedStatelessInputs: unknown[] | undefined;
+
+/**
+ * Whether the browser-stored kubeconfigs are still the ones the stateless clusters were last
+ * loaded from. A store that cannot be read counts as changed.
+ */
+async function statelessInputsUnchanged(): Promise<boolean> {
+  if (loadedStatelessInputs === undefined) return false;
+  try {
+    return _.isEqual((await getStatelessClusterKubeConfigs()) ?? [], loadedStatelessInputs);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Parses the cluster config from the backend and updates the redux store
  * if the present stored config is different from the fetched one.
  */
-export async function fetchStatelessClusterKubeConfigs(dispatch: any) {
+export function fetchStatelessClusterKubeConfigs(dispatch: any): Promise<void> {
+  if (!pendingStatelessRefresh) {
+    pendingStatelessRefresh = enqueueConfigOperation(() =>
+      refreshStatelessClusterKubeConfigs(dispatch)
+    )
+      .then(loaded => {
+        if (loaded && store.getState().config.statelessClustersUnavailable) {
+          dispatch(setStatelessClustersUnavailable(false));
+        }
+      })
+      .catch(async (err: Error) => {
+        console.error('Error getting config:', err);
+        // Finish the initial load without these clusters rather than block the app on it, but
+        // record that they are unknown: projects may have namespaces in them.
+        if (store.getState().config.statelessClusters === null) {
+          loadedStatelessInputs = undefined;
+          dispatch(setStatelessConfig({ statelessClusters: {} }));
+          dispatch(setStatelessClustersUnavailable(true));
+          return;
+        }
+        // Clusters loaded earlier stay shown, but once the stored kubeconfigs changed (e.g. a
+        // newly imported one) they are no longer the whole inventory, so project operations
+        // that need every cluster stay blocked until a load succeeds.
+        if (
+          !store.getState().config.statelessClustersUnavailable &&
+          !(await statelessInputsUnchanged())
+        ) {
+          dispatch(setStatelessClustersUnavailable(true));
+        }
+      })
+      .finally(() => {
+        pendingStatelessRefresh = undefined;
+      });
+  }
+  return pendingStatelessRefresh;
+}
+
+/**
+ * Loads the browser-stored clusters into the store.
+ *
+ * @returns Whether the stored clusters are now loaded; false when a newer change to them made
+ *          this result stale.
+ */
+async function refreshStatelessClusterKubeConfigs(dispatch: any): Promise<boolean> {
   const config = await getStatelessClusterKubeConfigs();
 
   if (!config || config.length === 0) {
     const statelessClusters = store.getState().config.statelessClusters;
-    if (statelessClusters && Object.keys(statelessClusters).length > 0) {
+    // Null means not loaded yet, so an empty result is recorded too.
+    if (statelessClusters === null || Object.keys(statelessClusters).length > 0) {
       dispatch(setStatelessConfig({ statelessClusters: {} }));
     }
-    return;
+    loadedStatelessInputs = config ?? [];
+    return true;
   }
 
   const headers = addBackstageAuthHeaders(JSON_HEADERS);
@@ -443,18 +526,19 @@ export async function fetchStatelessClusterKubeConfigs(dispatch: any) {
     },
     false,
     false
-  )
-    .then((config: ParsedConfig) => {
-      const nextState = toStatelessConfigState(config);
-      const statelessClusters = store.getState().config.statelessClusters;
+  ).then(async (parsed: ParsedConfig) => {
+    if (!_.isEqual(config, await getStatelessClusterKubeConfigs())) {
+      return false;
+    }
+    const nextState = toStatelessConfigState(parsed);
+    const statelessClusters = store.getState().config.statelessClusters;
 
-      if (isEqualClusterConfigs(statelessClusters, nextState.statelessClusters)) {
-        dispatch(setStatelessConfig(nextState));
-      }
-    })
-    .catch((err: Error) => {
-      console.error('Error getting config:', err);
-    });
+    if (isEqualClusterConfigs(statelessClusters, nextState.statelessClusters)) {
+      dispatch(setStatelessConfig(nextState));
+    }
+    loadedStatelessInputs = config;
+    return true;
+  });
 }
 
 const exportFunctions = {

@@ -585,11 +585,14 @@ describe('EditorDialog', () => {
     expect(closeButton).toHaveAttribute('aria-controls', textareaId);
   });
 
-  it('configures the dialog content to scroll with a minimum height', () => {
-    renderEditorDialog();
+  it.each([
+    { noDialog: false, minHeight: '400px' },
+    { noDialog: true, minHeight: '0' },
+  ])('configures scrollable editor content with noDialog=$noDialog', ({ noDialog, minHeight }) => {
+    renderEditorDialog({ noDialog });
 
     const dialogContent = document.querySelector('.MuiDialogContent-root');
-    expect(dialogContent).toHaveStyle({ minHeight: '400px', overflowY: 'auto' });
+    expect(dialogContent).toHaveStyle({ minHeight, overflowY: 'auto' });
   });
 
   it('correctly sets textarea ID and aria-controls attributes when using Monaco editor onMount', () => {
@@ -897,6 +900,42 @@ describe('EditorDialog', () => {
       );
     });
     expect(screen.getByText('Failed to create Node node-1 in v1.')).toBeInTheDocument();
+  });
+
+  it('shows an apply error when a manifest has no metadata block', async () => {
+    const setOpen = vi.fn();
+    mockLoadAll.mockReturnValueOnce([{ apiVersion: 'v1', kind: 'ConfigMap' }]);
+    mockApply.mockRejectedValueOnce(new Error('metadata.name is required'));
+    renderEditorDialog({ setOpen });
+    fireEvent.change(screen.getByRole('textbox', { name: /code/i }), {
+      target: { value: 'apiVersion: v1\nkind: ConfigMap' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /save & apply/i }));
+
+    await act(async () => {
+      await expect(capturedAction.current?.()).rejects.toThrow('Failed to create ConfigMap');
+    });
+    expect(screen.getByText('metadata.name is required')).toBeInTheDocument();
+    expect(setOpen).toHaveBeenCalledWith(true);
+  });
+
+  it('uses metadata.generateName in the fallback error when metadata.name is omitted', async () => {
+    const setOpen = vi.fn();
+    mockLoadAll.mockReturnValueOnce([
+      { apiVersion: 'batch/v1', kind: 'Job', metadata: { generateName: 'job-' } },
+    ]);
+    mockApply.mockRejectedValueOnce({});
+    renderEditorDialog({ setOpen });
+    fireEvent.change(screen.getByRole('textbox', { name: /code/i }), {
+      target: { value: 'apiVersion: batch/v1\nkind: Job\nmetadata:\n  generateName: job-' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /save & apply/i }));
+
+    await act(async () => {
+      await expect(capturedAction.current?.()).rejects.toThrow('Failed to create Job job-.');
+    });
+    expect(screen.getByText('Failed to create Job job-.')).toBeInTheDocument();
+    expect(setOpen).toHaveBeenCalledWith(true);
   });
 
   describe('close confirmation', () => {

@@ -15,14 +15,6 @@ package k8cache
 
 // ResetForTesting clears package-global k8cache state between integration tests.
 func ResetForTesting() {
-	mu.Lock()
-
-	clientsetCache = make(map[string]*CachedClientSet)
-	blockedClientsetPrefixes = make(map[string]blockedPrefixEntry)
-	inFlight = make(map[string]*inFlightEntry)
-
-	mu.Unlock()
-
 	clearWatcherRegistriesForTesting()
 }
 

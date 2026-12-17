@@ -16,11 +16,13 @@
 
 import { Icon } from '@iconify/react';
 import Box from '@mui/material/Box';
+import Button from '@mui/material/Button';
 import Paper from '@mui/material/Paper';
 import { useTheme } from '@mui/material/styles';
 import MuiTable from '@mui/material/Table';
-import { TableCellProps } from '@mui/material/TableCell';
+import TableCell, { TableCellProps } from '@mui/material/TableCell';
 import TableHead from '@mui/material/TableHead';
+import Typography from '@mui/material/Typography';
 import { alpha, styled } from '@mui/system';
 import { visuallyHidden } from '@mui/utils';
 import {
@@ -29,6 +31,7 @@ import {
   MRT_Column,
   MRT_ColumnDef as MaterialTableColumn,
   MRT_Header,
+  MRT_Row,
   MRT_TableBodyCell,
   MRT_TableHeadCell,
   MRT_TableInstance,
@@ -38,6 +41,7 @@ import {
   MRT_ToggleFullScreenButton,
   MRT_ToggleGlobalFilterButton,
   MRT_TopToolbar,
+  MRT_VisibilityState,
   useMaterialReactTable,
   useMRT_Rows,
 } from 'material-react-table';
@@ -135,6 +139,8 @@ export type TableProps<RowItem extends Record<string, any>> = Omit<
    */
   loading?: boolean;
   renderRowSelectionToolbar?: (props: { table: MRT_TableInstance<RowItem> }) => ReactNode;
+  /** Additional controls beside the standard search and filter buttons. */
+  renderAdditionalToolbarActions?: (props: { table: MRT_TableInstance<RowItem> }) => ReactNode;
 };
 
 // Use a zero-indexed "useURLState" hook, so pages are shown in the URL as 1-indexed
@@ -220,6 +226,8 @@ type FacetedEntry = {
 };
 
 const facetedValuesByRows = new WeakMap<object, Map<string, FacetedEntry>>();
+/** Separate cache for non-dropdown columns so unvalidated values are never reused by dropdowns. */
+const rawFacetedValuesByRows = new WeakMap<object, Map<string, Map<any, number>>>();
 
 /**
  * The options a column offers: all of its values, or the most common ones once there are more
@@ -325,78 +333,120 @@ function activeFilterValues(column: { getFilterValue: () => unknown }) {
  * `enableFacetedValues ? ... : undefined`, and the dropdown reads faceted values regardless
  * of that flag.
  */
-const getDropdownFacetedUniqueValues: NonNullable<
-  MaterialTableOptions<Record<string, any>>['getFacetedUniqueValues']
-> = (table, columnId) => {
-  // TanStack types the option's table without MRT's additions; at runtime it is the
-  // MRT instance.
-  const mrtTable = table as unknown as MRT_TableInstance<Record<string, any>>;
-  return () => {
-    const column = table.getColumn(columnId);
-    const columnDef = column?.columnDef as TableColumn<Record<string, any>> | undefined;
-    const filterVariant = columnDef?.filterVariant;
-    if (
-      !column ||
-      (filterVariant !== 'select' &&
-        filterVariant !== 'multi-select' &&
-        filterVariant !== 'autocomplete') ||
-      // Caller options win in MRT, which then also drops the value counts these feed.
-      columnDef?.filterSelectOptions
-    ) {
-      return NO_FACETED_VALUES;
-    }
-    // Faceting on: the column's faceted row model. Faceting off: TanStack falls back to
-    // the pre-filtered rows (post-filterFunction), so the options are a superset of what
-    // the table shows and the counts MRT renders next to them are dataset-wide. Narrowing
-    // them would need the per-column faceted row models the guard turned off.
-    const { flatRows } = column.getFacetedRowModel();
-    const cachedColumns = facetedValuesByRows.get(flatRows);
-    const cached = cachedColumns?.get(columnId);
-    if (cached) {
-      return facetedView(cached, column, readsLabelsFromOptions(columnDef));
-    }
-    // Nobody can see the options while the filter UI is hidden and no filter is active,
-    // so do not walk the rows for them. Showing the UI re-renders the headers and lands
-    // here again with the walk allowed. From there every data update walks again, which
-    // measured around 8 ms per dropdown column per 10k rows.
-    // Only the subheader mode ties the filter UI to showColumnFilters. The popover and custom
-    // modes render it on their own terms, and the popover's open state lives inside MRT's
-    // filter label, which asks for these values on every header render either way, so there is
-    // nothing here to gate on. The cap and the per-row-model cache bound that idle cost.
-    const optionsAreVisible =
-      mrtTable.getState().showColumnFilters ||
-      (mrtTable.options.columnFilterDisplayMode ?? 'subheader') !== 'subheader' ||
-      column.getIsFiltered();
-    if (!optionsAreVisible) {
-      return NO_FACETED_VALUES;
-    }
-    const values = new Map<any, number>();
-    // MRT sorts the options with localeCompare, so anything but a string throws during
-    // the header render. Such a column keeps the empty dropdown it had before.
-    let sortable = true;
-    for (const row of flatRows) {
-      for (const value of row.getUniqueValues(columnId) ?? []) {
-        // MRT drops these before rendering the options, so they must not count either.
-        if (value === null || value === undefined) {
-          continue;
+function makeFacetedUniqueValues(
+  includeNonDropdownColumns: boolean
+): NonNullable<MaterialTableOptions<Record<string, any>>['getFacetedUniqueValues']> {
+  return (table, columnId) => {
+    // TanStack types the option's table without MRT's additions; at runtime it is the
+    // MRT instance.
+    const mrtTable = table as unknown as MRT_TableInstance<Record<string, any>>;
+    return () => {
+      const column = table.getColumn(columnId);
+      const columnDef = column?.columnDef as TableColumn<Record<string, any>> | undefined;
+      const filterVariant = columnDef?.filterVariant;
+      const isDropdown =
+        (filterVariant === 'select' ||
+          filterVariant === 'multi-select' ||
+          filterVariant === 'autocomplete') &&
+        // Caller options win in MRT, which then also drops the value counts these feed.
+        !columnDef?.filterSelectOptions;
+
+      if (!column) {
+        return NO_FACETED_VALUES;
+      }
+
+      if (!isDropdown) {
+        if (!includeNonDropdownColumns) {
+          return NO_FACETED_VALUES;
         }
-        if (typeof value !== 'string') {
-          sortable = false;
+        const { flatRows } = column.getFacetedRowModel();
+        const cachedColumns = rawFacetedValuesByRows.get(flatRows);
+        const cached = cachedColumns?.get(columnId);
+        if (cached) {
+          return cached;
+        }
+        const values = new Map<any, number>();
+        for (const row of flatRows) {
+          for (const value of row.getUniqueValues(columnId) ?? []) {
+            values.set(value, (values.get(value) ?? 0) + 1);
+          }
+        }
+        const perColumn = cachedColumns ?? new Map();
+        perColumn.set(columnId, values);
+        rawFacetedValuesByRows.set(flatRows, perColumn);
+        return values;
+      }
+
+      // Faceting on: the column's faceted row model. Faceting off: TanStack falls back to
+      // the pre-filtered rows (post-filterFunction), so the options are a superset of what
+      // the table shows and the counts MRT renders next to them are dataset-wide. Narrowing
+      // them would need the per-column faceted row models the guard turned off.
+      const { flatRows } = column.getFacetedRowModel();
+      const cachedColumns = facetedValuesByRows.get(flatRows);
+      const cached = cachedColumns?.get(columnId);
+      if (cached) {
+        return facetedView(cached, column, readsLabelsFromOptions(columnDef));
+      }
+      // Nobody can see the options while the filter UI is hidden and no filter is active,
+      // so do not walk the rows for them. Showing the UI re-renders the headers and lands
+      // here again with the walk allowed. From there every data update walks again, which
+      // measured around 8 ms per dropdown column per 10k rows.
+      // Only the subheader mode ties the filter UI to showColumnFilters. The popover and custom
+      // modes render it on their own terms, and the popover's open state lives inside MRT's
+      // filter label, which asks for these values on every header render either way, so there is
+      // nothing here to gate on. The cap and the per-row-model cache bound that idle cost.
+      const optionsAreVisible =
+        mrtTable.getState().showColumnFilters ||
+        (mrtTable.options.columnFilterDisplayMode ?? 'subheader') !== 'subheader' ||
+        column.getIsFiltered();
+      if (!optionsAreVisible) {
+        return NO_FACETED_VALUES;
+      }
+      const values = new Map<any, number>();
+      // MRT sorts the options with localeCompare, so anything but a string throws during
+      // the header render. Such a column keeps the empty dropdown it had before.
+      let sortable = true;
+      for (const row of flatRows) {
+        for (const value of row.getUniqueValues(columnId) ?? []) {
+          // MRT drops these before rendering the options, so they must not count either.
+          if (value === null || value === undefined) {
+            continue;
+          }
+          if (typeof value !== 'string') {
+            sortable = false;
+            break;
+          }
+          values.set(value, (values.get(value) ?? 0) + 1);
+        }
+        if (!sortable) {
           break;
         }
-        values.set(value, (values.get(value) ?? 0) + 1);
       }
-      if (!sortable) {
-        break;
-      }
-    }
-    const entry: FacetedEntry = { values: sortable ? values : NO_FACETED_VALUES };
-    const perColumn = cachedColumns ?? new Map();
-    perColumn.set(columnId, entry);
-    facetedValuesByRows.set(flatRows, perColumn);
-    return facetedView(entry, column, readsLabelsFromOptions(columnDef));
+      const entry: FacetedEntry = { values: sortable ? values : NO_FACETED_VALUES };
+      const perColumn = cachedColumns ?? new Map();
+      perColumn.set(columnId, entry);
+      facetedValuesByRows.set(flatRows, perColumn);
+      return facetedView(entry, column, readsLabelsFromOptions(columnDef));
+    };
   };
-};
+}
+
+const getDropdownFacetedUniqueValues = makeFacetedUniqueValues(false);
+const getFullFacetedUniqueValues = makeFacetedUniqueValues(true);
+
+/**
+ * Id MRT gives the actions column it renders for `enableRowActions`.
+ */
+const MRT_ROW_ACTIONS_COLUMN_ID = 'mrt-row-actions';
+
+/**
+ * Ids of the action columns, which follow the other columns in and out of view rather
+ * than being toggled on their own: the caller-defined one and MRT's built-in one.
+ */
+const ACTIONS_COLUMN_IDS = ['actions', MRT_ROW_ACTIONS_COLUMN_ID];
+
+/** Shared so that an absent map doesn't look like a new one on every render. */
+const NO_COLUMN_VISIBILITY: MRT_VisibilityState = {};
 
 /**
  * Tracks the current width of an element using a ResizeObserver.
@@ -479,11 +529,26 @@ export default function Table<RowItem extends Record<string, any>>({
   const tableContainerRef = useRef<HTMLDivElement>(null);
   const containerWidth = useContainerWidth(tableContainerRef);
 
-  // Controlled column visibility so responsive hiding, caller-provided visibility
-  // and MRT's own visibility changes all stay in sync.
-  const [columnVisibility, setColumnVisibility] = useState<Record<string, boolean>>(
+  const [initialColumnVisibility] = useState<MRT_VisibilityState>(
     tableProps.initialState?.columnVisibility ?? {}
   );
+
+  // Columns the user toggled while the caller doesn't control the visibility.
+  const [localColumnVisibility, setLocalColumnVisibility] = useState<MRT_VisibilityState>({});
+
+  // With a change callback the caller owns the visibility: its map holds the choices it
+  // accepted or restored, and a change it rejects never gets in. Without one, its map only
+  // holds defaults, which responsive hiding may still override.
+  const isVisibilityControlled = !!tableProps.onColumnVisibilityChange;
+  const explicitColumnVisibility = isVisibilityControlled
+    ? tableProps.state?.columnVisibility ?? NO_COLUMN_VISIBILITY
+    : localColumnVisibility;
+  const [internalActionVisibility, setInternalActionVisibility] = useState<MRT_VisibilityState>({});
+  const lastInternalActionsRef = useRef<boolean | undefined>();
+
+  // The visibility already sent in this event, so a second functional update in the same
+  // event builds on the first one rather than on what was last rendered.
+  const pendingColumnVisibility = useRef<MRT_VisibilityState>();
 
   // Provide defaults for the columns
   const tableColumns: TableColumn<RowItem>[] = useMemo(
@@ -523,18 +588,32 @@ export default function Table<RowItem extends Record<string, any>>({
     return ids;
   }, [tableProps.columns, tableProps.enableRowActions, tableProps.enableRowSelection]);
 
+  // Visibility before responsive hiding and before the user touched anything.
+  const baseColumnVisibility = useMemo<MRT_VisibilityState>(
+    () =>
+      isVisibilityControlled
+        ? tableProps.state?.columnVisibility ?? initialColumnVisibility
+        : { ...tableProps.state?.columnVisibility, ...initialColumnVisibility },
+    [isVisibilityControlled, tableProps.state?.columnVisibility, initialColumnVisibility]
+  );
+
   // Decide which columns to hide based on the available width. Columns are hidden by
   // ascending `responsivePriority` (least important first), then right-to-left among
   // equal priority. The first column is never hidden. When everything fits, nothing
-  // is hidden and the table renders as usual.
+  // is hidden and the table renders as usual. Columns the user turned on, locked
+  // columns, and action columns are never hidden here.
   const responsiveHidden = useMemo(() => {
-    const result: Record<string, boolean> = {};
+    const result: MRT_VisibilityState = {};
     if (!containerWidth) {
       return result;
     }
 
-    const callerVisibility = tableProps.state?.columnVisibility;
-    const dataCols = tableColumns.filter(col => callerVisibility?.[col.id ?? ''] !== false);
+    // Columns that would show without responsive hiding, so a column the user turned
+    // on is measured even when it is hidden by default.
+    const dataCols = tableColumns.filter(col => {
+      const id = col.id ?? '';
+      return explicitColumnVisibility[id] ?? baseColumnVisibility[id] !== false;
+    });
 
     let reserved = 0;
     if (tableProps.enableRowSelection) {
@@ -553,7 +632,13 @@ export default function Table<RowItem extends Record<string, any>>({
     // Columns we're allowed to hide, ordered by what to drop first.
     dataCols
       .map((col, index) => ({ col, index }))
-      .filter(({ index }) => index !== 0)
+      .filter(
+        ({ col, index }) =>
+          index !== 0 &&
+          explicitColumnVisibility[col.id ?? ''] !== true &&
+          col.enableHiding !== false &&
+          !ACTIONS_COLUMN_IDS.includes(col.id ?? '')
+      )
       .sort((a, b) => {
         const priorityDiff = (a.col.responsivePriority ?? 0) - (b.col.responsivePriority ?? 0);
         return priorityDiff !== 0 ? priorityDiff : b.index - a.index;
@@ -570,31 +655,66 @@ export default function Table<RowItem extends Record<string, any>>({
   }, [
     containerWidth,
     tableColumns,
-    tableProps.state?.columnVisibility,
+    baseColumnVisibility,
     tableProps.enableRowSelection,
     tableProps.enableRowActions,
+    explicitColumnVisibility,
   ]);
 
-  const mergedColumnVisibility = useMemo(
-    () => ({
-      // A change callback keeps local visibility at its initial value, so the caller's map
-      // is the complete value and local visibility only stands in while it is absent.
-      ...(tableProps.onColumnVisibilityChange
-        ? tableProps.state?.columnVisibility ?? columnVisibility
-        : { ...tableProps.state?.columnVisibility, ...columnVisibility }),
+  // An explicit choice outranks the responsive layout, so `explicitColumnVisibility`
+  // is applied last.
+  const mergedColumnVisibility = useMemo<MRT_VisibilityState>(() => {
+    const merged: MRT_VisibilityState = {
+      ...baseColumnVisibility,
       ...responsiveHidden,
-    }),
-    [
-      tableProps.onColumnVisibilityChange,
-      tableProps.state?.columnVisibility,
-      columnVisibility,
-      responsiveHidden,
-    ]
-  );
+      ...explicitColumnVisibility,
+      ...(tableProps.enableGrouping ? { 'mrt-row-expand': false } : {}),
+      ...internalActionVisibility,
+    };
 
-  // With faceting on, MRT installs TanStack's own implementation for every column, so ours
-  // is only needed to fill the gap it leaves behind when faceting is off.
-  const ownFacetedValues = !tableProps.enableFacetedValues && !tableProps.getFacetedUniqueValues;
+    for (const column of tableColumns) {
+      const id = column.id ?? '';
+      const callerVisibility = tableProps.state?.columnVisibility?.[id];
+      if (column.enableHiding === false && callerVisibility !== undefined) {
+        merged[id] = callerVisibility;
+      }
+    }
+
+    const dataColumns = tableColumns.filter(col => !ACTIONS_COLUMN_IDS.includes(col.id ?? ''));
+    if (dataColumns.length === 0) {
+      return merged;
+    }
+
+    const allDataColumnsHidden = dataColumns.every(col => merged[col.id ?? ''] === false);
+    const presentActionIds = ACTIONS_COLUMN_IDS.filter(
+      id =>
+        tableColumns.some(col => (col.id ?? '') === id) ||
+        (id === MRT_ROW_ACTIONS_COLUMN_ID && tableProps.enableRowActions)
+    );
+
+    if (allDataColumnsHidden) {
+      presentActionIds.forEach(id => {
+        merged[id] = false;
+      });
+    }
+
+    return merged;
+  }, [
+    baseColumnVisibility,
+    responsiveHidden,
+    explicitColumnVisibility,
+    tableColumns,
+    tableProps.enableRowActions,
+    tableProps.enableGrouping,
+    tableProps.state?.columnVisibility,
+    internalActionVisibility,
+  ]);
+
+  // Install our faceted-values handler unless the caller supplied one: dropdown columns
+  // always go through facetedView so active selections stay visible with count 0 even after
+  // updates remove the last matching row, while non-dropdown columns only walk rows when
+  // full faceting is enabled.
+  const ownFacetedValues = !tableProps.getFacetedUniqueValues;
 
   const table = useMaterialReactTable({
     ...tableProps,
@@ -605,8 +725,9 @@ export default function Table<RowItem extends Record<string, any>>({
     // The implementation only reads generic column metadata, so the erased row type is safe.
     ...(ownFacetedValues
       ? {
-          getFacetedUniqueValues:
-            getDropdownFacetedUniqueValues as MaterialTableOptions<RowItem>['getFacetedUniqueValues'],
+          getFacetedUniqueValues: (tableProps.enableFacetedValues
+            ? getFullFacetedUniqueValues
+            : getDropdownFacetedUniqueValues) as MaterialTableOptions<RowItem>['getFacetedUniqueValues'],
         }
       : {}),
     // Say so when the dropdown lists only part of the values. MRT renders this text field
@@ -656,6 +777,23 @@ export default function Table<RowItem extends Record<string, any>>({
     enablePagination: tableData.length > rowsPerPageOptions[0],
     enableDensityToggle: tableProps.enableDensityToggle ?? false,
     enableFullScreenToggle: tableProps.enableFullScreenToggle ?? false,
+    // MRT adds a drag handle to every header when grouping is enabled, for drag-to-group.
+    // Grouping is driven by the caller's state here, so only show it when asked for.
+    ...(tableProps.enableGrouping && tableProps.enableColumnDragging === undefined
+      ? { enableColumnDragging: false }
+      : {}),
+    // Group headings are rendered without a checkbox, so they can't be selected, and
+    // selecting rows never reaches the rows of a collapsed group or of another page.
+    ...(tableProps.enableGrouping && tableProps.enableRowSelection
+      ? {
+          enableRowSelection: (row: MRT_Row<RowItem>) =>
+            !row.getIsGrouped() &&
+            (typeof tableProps.enableRowSelection === 'function'
+              ? tableProps.enableRowSelection(row)
+              : true),
+          enableSubRowSelection: false,
+        }
+      : {}),
     enableColumnActions: false,
     localization: getTableLocalization(i18n.resolvedLanguage || i18n.language),
     autoResetAll: false,
@@ -673,7 +811,67 @@ export default function Table<RowItem extends Record<string, any>>({
       }
     },
     onGlobalFilterChange: setGlobalFilter,
-    onColumnVisibilityChange: tableProps.onColumnVisibilityChange ?? setColumnVisibility,
+    onColumnVisibilityChange: (
+      updater: MRT_VisibilityState | ((old: MRT_VisibilityState) => MRT_VisibilityState)
+    ) => {
+      const isUpdater = typeof updater === 'function';
+      const previous = pendingColumnVisibility.current ?? mergedColumnVisibility;
+      const next = isUpdater ? updater(previous) : updater;
+      const knownIds = new Set([
+        ...tableColumns.map(col => col.id ?? ''),
+        ...Object.keys(previous),
+        ...Object.keys(next),
+      ]);
+      // Replaying a functional updater against inverse visibility distinguishes a column
+      // explicitly assigned false/true by actions such as Hide all from one merely copied
+      // forward at its responsive value.
+      const alternate = isUpdater
+        ? updater(Object.fromEntries([...knownIds].map(id => [id, previous[id] === false])))
+        : undefined;
+
+      // Action columns are derived from the other columns, never a user choice.
+      const changes: MRT_VisibilityState = {};
+      knownIds.forEach(id => {
+        if (ACTIONS_COLUMN_IDS.includes(id)) {
+          return;
+        }
+        const wasVisible = previous[id] !== false;
+        const isVisible = next[id] !== false;
+        const explicitlySet =
+          (!isUpdater && Object.prototype.hasOwnProperty.call(next, id)) ||
+          (alternate !== undefined && isVisible === (alternate[id] !== false));
+        if (wasVisible !== isVisible || explicitlySet) {
+          changes[id] = isVisible;
+        }
+      });
+
+      if (Object.keys(changes).length === 0) {
+        return;
+      }
+
+      if (!pendingColumnVisibility.current) {
+        queueMicrotask(() => {
+          pendingColumnVisibility.current = undefined;
+        });
+      }
+      pendingColumnVisibility.current = { ...previous, ...changes };
+
+      if (!isVisibilityControlled) {
+        setLocalColumnVisibility(prev => ({ ...prev, ...changes }));
+        return;
+      }
+
+      // A complete map replaces the caller's, so carry over how it set the action columns.
+      const isActionColumn = ([id]: [string, boolean]) => ACTIONS_COLUMN_IDS.includes(id);
+      tableProps.onColumnVisibilityChange?.(
+        isUpdater
+          ? (old: MRT_VisibilityState) => ({ ...old, ...changes })
+          : Object.fromEntries([
+              ...Object.entries(baseColumnVisibility).filter(isActionColumn),
+              ...Object.entries(next).filter(entry => !isActionColumn(entry)),
+            ])
+      );
+    },
     renderToolbarInternalActions: ({ table: tbl }) => {
       const isSomeRowsSelected =
         tableProps.enableRowSelection && tbl.getSelectedRowModel().rows.length !== 0;
@@ -702,6 +900,7 @@ export default function Table<RowItem extends Record<string, any>>({
           {enableFilters && enableColumnFilters && columnFilterDisplayMode !== 'popover' && (
             <MRT_ToggleFiltersButton table={tbl} />
           )}
+          {tableProps.renderAdditionalToolbarActions?.({ table: tbl })}
           {(enableHiding || enableColumnOrdering || enableColumnPinning) && (
             <ColumnVisibilityButton table={tbl} />
           )}
@@ -792,10 +991,14 @@ export default function Table<RowItem extends Record<string, any>>({
       size: 'small',
       sx: { padding: 0 },
     },
-    muiSelectAllCheckboxProps: {
+    muiSelectAllCheckboxProps: ({ table: tbl }) => ({
       size: 'small',
       sx: { padding: 0 },
-    },
+      // MRT's page selection state also counts the rows of collapsed groups and the rest
+      // of a group on later pages, which can't be selected here, so the checkbox would never
+      // read as checked or clear the rows it selected. Reflect the rows on screen instead.
+      ...(tableProps.enableGrouping ? getGroupedSelectAllState(tbl) : {}),
+    }),
   });
 
   useShortcut(
@@ -808,21 +1011,27 @@ export default function Table<RowItem extends Record<string, any>>({
     [table]
   );
 
-  // Hide actions column when others are hidden
+  // Explicitly visible columns may not fit. Keep their minimum widths inside the
+  // existing table scroll container, leaving toolbar layout and normal tables intact.
+  const needsHorizontalScroll =
+    containerWidth > 0 &&
+    tableColumns.filter(col => mergedColumnVisibility[col.id ?? ''] !== false).length *
+      DEFAULT_MIN_COLUMN_WIDTH +
+      (tableProps.enableRowSelection ? 44 : 0) +
+      (tableProps.enableRowActions ? 52 : 0) >
+      containerWidth;
+
   useEffect(() => {
-    const visibility = table.getState().columnVisibility || {};
-
-    const shouldHideActions = tableColumns
-      .filter(col => (col.id ?? '') !== 'actions')
-      .every(col => visibility[col.id ?? ''] === false);
-
-    if (shouldHideActions && visibility['actions'] !== false) {
-      table.setColumnVisibility(prev => ({ ...prev, actions: false }));
-    } else if (!shouldHideActions && visibility['actions'] === false) {
-      table.setColumnVisibility(prev => ({ ...prev, actions: true }));
+    const actionsHidden = table.getState().columnVisibility?.actions === false;
+    if (lastInternalActionsRef.current === actionsHidden) {
+      return;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [table.getState().columnVisibility, tableColumns, table]);
+    lastInternalActionsRef.current = actionsHidden;
+    setInternalActionVisibility(actionsHidden ? { actions: false } : {});
+    if (actionsHidden) {
+      table.setColumnVisibility(prev => ({ ...prev, actions: false }));
+    }
+  }, [table]);
 
   const gridTemplateColumns = useMemo(() => {
     let preGridTemplateColumns = tableProps.columns
@@ -832,14 +1041,23 @@ export default function Table<RowItem extends Record<string, any>>({
         return !isHidden;
       })
       .map(it => {
-        if (typeof it.gridTemplate === 'number') {
-          return `${it.gridTemplate}fr`;
+        const track =
+          typeof it.gridTemplate === 'number' ? `${it.gridTemplate}fr` : it.gridTemplate ?? '1fr';
+        // Preserve explicit CSS sizing (such as minmax), while flexible and intrinsic
+        // tracks need a minimum to produce real overflow rather than crushed cells.
+        if (needsHorizontalScroll && /^(\d*\.?\d+fr|auto|min-content|max-content)$/.test(track)) {
+          return `minmax(${DEFAULT_MIN_COLUMN_WIDTH}px, ${track})`;
         }
-        return it.gridTemplate ?? '1fr';
+        return track;
       })
       .join(' ');
-    if (tableProps.enableRowActions) {
-      preGridTemplateColumns = `${preGridTemplateColumns} 0.05fr`;
+    if (
+      tableProps.enableRowActions &&
+      mergedColumnVisibility[MRT_ROW_ACTIONS_COLUMN_ID] !== false
+    ) {
+      preGridTemplateColumns = `${preGridTemplateColumns} ${
+        needsHorizontalScroll ? 'minmax(52px, 0.05fr)' : '0.05fr'
+      }`;
     }
     if (tableProps.enableRowSelection) {
       preGridTemplateColumns = `44px ${preGridTemplateColumns}`;
@@ -851,6 +1069,7 @@ export default function Table<RowItem extends Record<string, any>>({
     mergedColumnVisibility,
     tableProps.enableRowActions,
     tableProps.enableRowSelection,
+    needsHorizontalScroll,
   ]);
 
   const rows = useMRT_Rows(table);
@@ -883,7 +1102,7 @@ export default function Table<RowItem extends Record<string, any>>({
       const newSelected: Record<string, boolean> = {};
       for (let i = start; i <= end; i++) {
         const rowId = rowIds[i];
-        if (rowId) {
+        if (rowId && !(tableProps.enableGrouping && rows[i]?.getIsGrouped())) {
           newSelected[rowId] = true;
         }
       }
@@ -897,9 +1116,10 @@ export default function Table<RowItem extends Record<string, any>>({
   };
 
   const emptyMsg = emptyMessage || t('No data to be shown.');
-  const isEmpty = !tableProps.data?.length && !loading;
+  const isEmpty = !errorMessage && !tableProps.data?.length && !loading;
   const noSearchResults = !errorMessage && !loading && !isEmpty && rows.length === 0;
-  const statusMsg = isEmpty ? emptyMsg : noSearchResults ? t('No results found') : '';
+  const statusMsg =
+    errorMessage || (isEmpty ? emptyMsg : noSearchResults ? t('No results found') : '');
 
   // Defer status text by one render so NVDA always sees a change ('' → message).
   const [announcedStatus, setAnnouncedStatus] = useState<
@@ -931,6 +1151,7 @@ export default function Table<RowItem extends Record<string, any>>({
       <>
         {(tableProps.enableTopToolbar ?? true) && <MRT_TopToolbar table={table} />}
         <MuiTable
+          tabIndex={needsHorizontalScroll ? 0 : undefined}
           sx={{
             display: 'grid',
             border: '1px solid',
@@ -953,22 +1174,53 @@ export default function Table<RowItem extends Record<string, any>>({
                   sorting={header.column.getIsSorted()}
                   showColumnFilters={table.getState().showColumnFilters}
                   selected={table.getSelectedRowModel().flatRows.length}
+                  pageSelection={
+                    tableProps.enableGrouping
+                      ? rows
+                          .map(
+                            row =>
+                              `${row.id}:${row.getCanSelect() ? 1 : 0}${
+                                row.getIsSelected() ? 1 : 0
+                              }`
+                          )
+                          .join('\n')
+                      : ''
+                  }
                   filterValue={header.column.getFilterValue()}
                 />
               ))}
             </StyledHeadRow>
           </TableHead>
           <StyledBody>
-            {rows.map((row, index) => (
-              <Row
-                key={row.id}
-                rowIndex={index}
-                cells={row.getVisibleCells() as MRT_Cell<Record<string, any>, unknown>[]}
-                table={table as MRT_TableInstance<Record<string, any>>}
-                isSelected={row.getIsSelected()}
-                onRowClick={handleRowClick}
-              />
-            ))}
+            {tableProps.enableGrouping &&
+              getContinuedGroupRows(table, rows).map(row => (
+                <GroupRow
+                  key={`${row.id}-continued`}
+                  row={row as MRT_Row<Record<string, any>>}
+                  table={table as MRT_TableInstance<Record<string, any>>}
+                  isExpanded={row.getIsExpanded()}
+                  continued
+                />
+              ))}
+            {rows.map((row, index) =>
+              tableProps.enableGrouping && row.getIsGrouped() ? (
+                <GroupRow
+                  key={row.id}
+                  row={row as MRT_Row<Record<string, any>>}
+                  table={table as MRT_TableInstance<Record<string, any>>}
+                  isExpanded={row.getIsExpanded()}
+                />
+              ) : (
+                <Row
+                  key={row.id}
+                  rowIndex={index}
+                  cells={row.getVisibleCells() as MRT_Cell<Record<string, any>, unknown>[]}
+                  table={table as MRT_TableInstance<Record<string, any>>}
+                  isSelected={row.getIsSelected()}
+                  onRowClick={handleRowClick}
+                />
+              )
+            )}
           </StyledBody>
         </MuiTable>
         {(!hideEmptyBottomToolbar ||
@@ -1007,6 +1259,12 @@ const MemoHeadCell = memo(
     sorting: string | false;
     isFiltered: boolean;
     selected: number;
+    /**
+     * The rows on screen with whether each can be and is selected, when the select all
+     * state depends on them. It changes without the selected count or the row ids, e.g.
+     * when a row becomes selectable.
+     */
+    pageSelection: string;
     showColumnFilters: boolean;
     filterValue: any;
   }) => {
@@ -1026,9 +1284,115 @@ const MemoHeadCell = memo(
     a.sorting === b.sorting &&
     a.isFiltered === b.isFiltered &&
     a.showColumnFilters === b.showColumnFilters &&
-    (a.header.column.id === 'mrt-row-select' ? a.selected === b.selected : true) &&
+    (a.header.column.id === 'mrt-row-select'
+      ? a.selected === b.selected && a.pageSelection === b.pageSelection
+      : true) &&
     a.filterValue === b.filterValue
 );
+
+/**
+ * Select-all state for a grouped table, based on the selectable rows on screen: the rows
+ * of expanded groups on the current page.
+ */
+function getGroupedSelectAllState<RowItem extends Record<string, any>>(
+  table: MRT_TableInstance<RowItem>
+) {
+  const visibleRows = table
+    .getRowModel()
+    .rows.filter(row => !row.getIsGrouped() && row.getCanSelect());
+  const selectedCount = visibleRows.filter(row => row.getIsSelected()).length;
+  const checked = visibleRows.length > 0 && selectedCount === visibleRows.length;
+  return {
+    checked,
+    indeterminate: !checked && selectedCount > 0,
+  };
+}
+
+/**
+ * The group headings above the first row of a page that are on an earlier page, outermost
+ * first, so a group continuing from the previous page still shows what it is.
+ */
+function getContinuedGroupRows<RowItem extends Record<string, any>>(
+  table: MRT_TableInstance<RowItem>,
+  pageRows: MRT_Row<RowItem>[]
+): MRT_Row<RowItem>[] {
+  const firstRow = pageRows[0];
+  if (!firstRow || firstRow.depth === 0) {
+    return [];
+  }
+  const allRows = table.getPrePaginationRowModel().rows;
+  const start = allRows.findIndex(row => row.id === firstRow.id);
+  const headings: MRT_Row<RowItem>[] = [];
+  let depth = firstRow.depth;
+  for (let index = start - 1; index >= 0 && depth > 0; index--) {
+    const row = allRows[index];
+    if (row.getIsGrouped() && row.depth < depth) {
+      headings.unshift(row);
+      depth = row.depth;
+    }
+  }
+  return headings;
+}
+
+/**
+ * A full-width row heading a group of rows, with a button to collapse or expand it.
+ * The label comes from the grouping column's `GroupedCell`, falling back to its value.
+ */
+function GroupRow<RowItem extends Record<string, any>>({
+  row,
+  table,
+  isExpanded,
+  continued = false,
+}: {
+  row: MRT_Row<RowItem>;
+  table: MRT_TableInstance<RowItem>;
+  isExpanded: boolean;
+  /** Whether the group started on an earlier page. */
+  continued?: boolean;
+}) {
+  const { t } = useTranslation();
+  const column = row.groupingColumnId ? table.getColumn(row.groupingColumnId) : undefined;
+  const cell = row.getAllCells().find(it => it.column.id === row.groupingColumnId);
+  const GroupedCell = column?.columnDef.GroupedCell;
+  const label =
+    GroupedCell && column
+      ? GroupedCell({ cell: cell as MRT_Cell<RowItem, unknown>, column, row, table })
+      : String(row.groupingValue ?? '');
+  const count = row.getLeafRows().filter(it => !it.getIsGrouped()).length;
+
+  return (
+    <StyledRow data-grouped="true">
+      <TableCell
+        colSpan={table.getVisibleLeafColumns().length}
+        sx={theme => ({
+          gridColumn: '1 / -1',
+          py: 0.5,
+          borderColor: theme.palette.divider,
+          background: theme.palette.background.muted,
+        })}
+      >
+        <Button
+          color="inherit"
+          size="small"
+          aria-expanded={isExpanded}
+          onClick={row.getToggleExpandedHandler()}
+          startIcon={<Icon icon={isExpanded ? 'mdi:chevron-down' : 'mdi:chevron-right'} />}
+          sx={{ textTransform: 'none', fontWeight: 'bold' }}
+        >
+          {label}
+          <Typography component="span" variant="body2" color="text.secondary" sx={{ ml: 1 }}>
+            ({count})
+          </Typography>
+          {continued && (
+            <Typography component="span" variant="body2" color="text.secondary" sx={{ ml: 1 }}>
+              {t('continued')}
+            </Typography>
+          )}
+        </Button>
+      </TableCell>
+    </StyledRow>
+  );
+}
 
 const Row = memo(
   <RowItem extends Record<string, any>>({

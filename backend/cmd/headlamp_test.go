@@ -627,7 +627,7 @@ func TestDynamicClusters(t *testing.T) {
 	tests := []struct {
 		name                string
 		clusters            []ClusterReq
-		expectedState       int
+		expectedStates      []int
 		expectedNumClusters int
 	}{
 		{
@@ -649,7 +649,7 @@ func TestDynamicClusters(t *testing.T) {
 					CertificateAuthorityData: caData,
 				},
 			},
-			expectedState:       http.StatusCreated,
+			expectedStates:      []int{http.StatusCreated, http.StatusCreated, http.StatusCreated},
 			expectedNumClusters: 3,
 		},
 		{
@@ -666,7 +666,7 @@ func TestDynamicClusters(t *testing.T) {
 					CertificateAuthorityData: caData,
 				},
 			},
-			expectedState:       http.StatusCreated,
+			expectedStates:      []int{http.StatusCreated, http.StatusConflict},
 			expectedNumClusters: 1,
 		},
 		{
@@ -683,7 +683,7 @@ func TestDynamicClusters(t *testing.T) {
 					CertificateAuthorityData: []byte("abcde"),
 				},
 			},
-			expectedState:       http.StatusBadRequest,
+			expectedStates:      []int{http.StatusBadRequest, http.StatusBadRequest},
 			expectedNumClusters: 0,
 		},
 		{
@@ -693,7 +693,7 @@ func TestDynamicClusters(t *testing.T) {
 				Server:                   &newClusterServer,
 				CertificateAuthorityData: []byte("abcde"),
 			}},
-			expectedState:       http.StatusBadRequest,
+			expectedStates:      []int{http.StatusBadRequest},
 			expectedNumClusters: 0,
 		},
 		{
@@ -704,7 +704,7 @@ func TestDynamicClusters(t *testing.T) {
 				InsecureSkipTLSVerify:    true,
 				CertificateAuthorityData: caData,
 			}},
-			expectedState:       http.StatusBadRequest,
+			expectedStates:      []int{http.StatusBadRequest},
 			expectedNumClusters: 0,
 		},
 	}
@@ -731,13 +731,13 @@ func TestDynamicClusters(t *testing.T) {
 
 			var resp *httptest.ResponseRecorder
 
-			for _, clusterReq := range tc.clusters {
+			for i, clusterReq := range tc.clusters {
 				r, err := getResponseFromRestrictedEndpoint(handler, "POST", "/cluster", clusterReq)
 				if err != nil {
 					t.Fatal(err)
 				}
 
-				assert.Equal(t, tc.expectedState, r.Code, r.Body.String())
+				assert.Equal(t, tc.expectedStates[i], r.Code, r.Body.String())
 
 				// Verify if the created cluster matches what we asked to be created
 				if r.Code == http.StatusCreated {
@@ -795,6 +795,50 @@ func TestDynamicClusters(t *testing.T) {
 			assert.Len(t, c.getClusters(), tc.expectedNumClusters)
 		})
 	}
+}
+
+func TestDynamicClusterUploadRejectsBatchAtomically(t *testing.T) {
+	store := kubeconfig.NewContextStore()
+	config := &HeadlampConfig{HeadlampConfig: &headlampconfig.HeadlampConfig{
+		HeadlampCFG: &headlampconfig.HeadlampCFG{
+			UseInCluster: false, EnableDynamicClusters: true,
+			KubeConfigStore: store, KubeConfigDir: t.TempDir(),
+		},
+		Cache:            cache.New[interface{}](),
+		TelemetryConfig:  GetDefaultTestTelemetryConfig(),
+		TelemetryHandler: &telemetry.RequestHandler{},
+	}}
+	handler := createHeadlampHandler(newTestHandlerCtx(t), config)
+
+	upload := api.NewConfig()
+	upload.Clusters["valid"] = &api.Cluster{Server: "https://valid.example"}
+	upload.AuthInfos["valid"] = &api.AuthInfo{Token: "valid-token"}
+	upload.Contexts["valid"] = &api.Context{Cluster: "valid", AuthInfo: "valid"}
+	upload.Contexts["broken"] = &api.Context{Cluster: "missing", AuthInfo: "valid"}
+	upload.CurrentContext = "valid"
+	invalidData, err := clientcmd.Write(*upload)
+	require.NoError(t, err)
+
+	invalid := base64.StdEncoding.EncodeToString(invalidData)
+
+	response, err := getResponseFromRestrictedEndpoint(
+		handler, http.MethodPost, "/cluster", ClusterReq{KubeConfig: &invalid})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadRequest, response.Code)
+	assert.Empty(t, config.getClusters())
+
+	delete(upload.Contexts, "broken")
+	validData, err := clientcmd.Write(*upload)
+	require.NoError(t, err)
+
+	valid := base64.StdEncoding.EncodeToString(validData)
+	response, err = getResponseFromRestrictedEndpoint(
+		handler, http.MethodPost, "/cluster", ClusterReq{KubeConfig: &valid})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusCreated, response.Code, response.Body.String())
+
+	_, err = store.GetContext("valid")
+	require.NoError(t, err, "a corrected retry must not encounter an unpersisted cache entry")
 }
 
 // TestDynamicClusterRejectsBlankNameOrServer checks that adding a cluster by name and server
@@ -944,6 +988,49 @@ func TestGetClustersClusterInventorySource(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "ControlPlaneHealthy", configCondition["type"])
 	assert.Equal(t, "False", configCondition["status"])
+}
+
+// TestGetClustersUsesServiceAccountToken checks the signal the auth chooser relies on to
+// know that a user-supplied token would never be applied to a cluster.
+func TestGetClustersUsesServiceAccountToken(t *testing.T) {
+	inClusterContext := func() *kubeconfig.Context {
+		return &kubeconfig.Context{
+			Name:        "in-cluster",
+			KubeContext: &api.Context{Cluster: "in-cluster", AuthInfo: "in-cluster"},
+			Cluster:     &api.Cluster{Server: "https://kubernetes.default.svc"},
+			//nolint:gosec // G101: a path to the mounted service account token, not a credential.
+			AuthInfo: &api.AuthInfo{TokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token"},
+			Source:   kubeconfig.InCluster,
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		unsafe   bool
+		expected bool
+	}{
+		{name: "reported when the backend authenticates with its own token", unsafe: true, expected: true},
+		{name: "not reported when per-user auth is in effect", unsafe: false, expected: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := kubeconfig.NewContextStore()
+			require.NoError(t, store.AddContext(inClusterContext()))
+
+			c := &HeadlampConfig{
+				HeadlampConfig: &headlampconfig.HeadlampConfig{
+					HeadlampCFG: &headlampconfig.HeadlampCFG{
+						KubeConfigStore:              store,
+						UseInCluster:                 true,
+						UnsafeUseServiceAccountToken: tc.unsafe,
+					},
+				},
+			}
+
+			clusters := c.getClusters()
+			require.Len(t, clusters, 1)
+			assert.Equal(t, tc.expected, clusters[0].UsesServiceAccountToken)
+		})
+	}
 }
 
 // clusterInventoryConfigContext returns a minimal discovered context with Cluster Inventory metadata.
@@ -1556,8 +1643,9 @@ func TestDrainNodeStatusNonStringCacheValue(t *testing.T) {
 func TestDrainNodePodDeletionFailure(t *testing.T) {
 	podOk := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pod-ok",
-			Namespace: "default",
+			Name:            "pod-ok",
+			Namespace:       "default",
+			OwnerReferences: managedOwnerRefs(),
 		},
 		Spec: corev1.PodSpec{
 			NodeName: "test-node",
@@ -1580,8 +1668,9 @@ func TestDrainNodePodDeletionFailure(t *testing.T) {
 	}
 	podFail := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pod-fail",
-			Namespace: "kube-system",
+			Name:            "pod-fail",
+			Namespace:       "kube-system",
+			OwnerReferences: managedOwnerRefs(),
 		},
 		Spec: corev1.PodSpec{
 			NodeName: "test-node",
@@ -1646,8 +1735,9 @@ func TestDrainNodePodDeletionFailure(t *testing.T) {
 func TestDrainNodeAllPodsDeletedSuccessfully(t *testing.T) {
 	pod1 := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pod-1",
-			Namespace: "default",
+			Name:            "pod-1",
+			Namespace:       "default",
+			OwnerReferences: managedOwnerRefs(),
 		},
 		Spec: corev1.PodSpec{
 			NodeName: "test-node",
@@ -1752,10 +1842,43 @@ func TestHasEmptyDirVolume(t *testing.T) {
 	assert.False(t, hasEmptyDirVolume(&corev1.Pod{}))
 }
 
+func TestIsUnmanagedPod(t *testing.T) {
+	controller := true
+	tests := []struct {
+		name string
+		pod  *corev1.Pod
+		want bool
+	}{
+		{name: "no owner references", pod: &corev1.Pod{}, want: true},
+		{
+			name: "owner reference without controller flag",
+			pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{
+				Kind: "ReplicaSet", Name: "rs",
+			}}}},
+			want: true,
+		},
+		{
+			name: "controller owner reference",
+			pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{
+				Kind: "ReplicaSet", Name: "rs", Controller: &controller,
+			}}}},
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isUnmanagedPod(tc.pod))
+		})
+	}
+}
+
 func TestDrainNodeSkipsMirrorAndFailsOnEmptyDir(t *testing.T) {
 	normalPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "normal", Namespace: "default"},
-		Spec:       corev1.PodSpec{NodeName: "test-node"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "normal", Namespace: "default", OwnerReferences: managedOwnerRefs(),
+		},
+		Spec: corev1.PodSpec{NodeName: "test-node"},
 	}
 	mirrorPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1768,7 +1891,9 @@ func TestDrainNodeSkipsMirrorAndFailsOnEmptyDir(t *testing.T) {
 		Spec: corev1.PodSpec{NodeName: "test-node"},
 	}
 	emptyDirPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "emptydir", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "emptydir", Namespace: "default", OwnerReferences: managedOwnerRefs(),
+		},
 		Spec: corev1.PodSpec{
 			NodeName: "test-node",
 			Volumes: []corev1.Volume{{
@@ -1789,7 +1914,8 @@ func TestDrainNodeSkipsMirrorAndFailsOnEmptyDir(t *testing.T) {
 	status := waitForDrainStatus(t, testCache, cacheKey)
 
 	assert.Equal(t,
-		"error: failed to evict 1 pod(s): default/emptydir: uses emptyDir volume",
+		"error: failed to evict 1 pod(s): "+
+			"cannot delete Pods with local storage: default/emptydir",
 		status)
 
 	_, err := fakeClient.CoreV1().Pods("default").Get(
@@ -1837,14 +1963,101 @@ func TestDrainNodeEvictsTerminalEmptyDirPod(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(err), "terminal pod should be evicted")
 }
 
+// A bare pod (no controller) must fail the drain and must not be evicted, matching kubectl drain,
+// which refuses unmanaged pods without --force. A managed pod on the same node is spared because
+// the preflight check aborts the drain before any eviction.
+func TestDrainNodeRefusesUnmanagedPod(t *testing.T) {
+	barePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "bare", Namespace: "default"},
+		Spec:       corev1.PodSpec{NodeName: "test-node"},
+	}
+	managedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "managed", Namespace: "default", OwnerReferences: managedOwnerRefs(),
+		},
+		Spec: corev1.PodSpec{NodeName: "test-node"},
+	}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node"}}
+	fakeClient := fake.NewClientset(node, barePod, managedPod)
+	evictionRemovesPod(fakeClient)
+
+	testCache := cache.New[interface{}]()
+	config := &HeadlampConfig{HeadlampConfig: &headlampconfig.HeadlampConfig{Cache: testCache}}
+	cacheKey := uuid.NewSHA1(uuid.Nil, []byte("test-node"+"\x00"+"test-cluster")).String()
+
+	config.drainNode(context.Background(), fakeClient, "test-node", "test-cluster")
+
+	assert.Equal(t,
+		"error: failed to evict 1 pod(s): "+
+			"cannot delete Pods that declare no controller: default/bare",
+		waitForDrainStatus(t, testCache, cacheKey))
+
+	_, err := fakeClient.CoreV1().Pods("default").Get(
+		context.Background(), "bare", metav1.GetOptions{})
+	assert.NoError(t, err, "unmanaged pod must not be evicted")
+
+	_, err = fakeClient.CoreV1().Pods("default").Get(
+		context.Background(), "managed", metav1.GetOptions{})
+	assert.NoError(t, err, "managed pod must remain when preflight blocks the drain")
+
+	for _, action := range fakeClient.Actions() {
+		assert.NotEqual(t, "eviction", action.GetSubresource(),
+			"no pods should be evicted after a safety failure")
+	}
+}
+
+func TestFilterDrainPodsMatchesKubectlSafetyOrder(t *testing.T) {
+	pods := []corev1.Pod{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "unmanaged-storage", Namespace: "default"},
+			Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			}}},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "terminal-bare", Namespace: "default",
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "failed-bare", Namespace: "default"},
+			Status:     corev1.PodStatus{Phase: corev1.PodFailed},
+		},
+	}
+
+	pending, safetyErrors := filterDrainPods(pods)
+
+	require.Len(t, pending, 2)
+	assert.Equal(t, "terminal-bare", pending[0].Name)
+	assert.Equal(t, "failed-bare", pending[1].Name)
+	assert.Equal(t, []string{
+		"cannot delete Pods with local storage: default/unmanaged-storage",
+	}, safetyErrors)
+}
+
+// managedOwnerRefs returns a controller owner reference so a test pod counts as managed by a
+// controller. Without it, filterDrainPods treats the pod as an unmanaged "bare" pod and refuses
+// the drain, which is not what these eviction-behaviour tests are exercising.
+func managedOwnerRefs() []metav1.OwnerReference {
+	controller := true
+
+	return []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs", Controller: &controller,
+	}}
+}
+
 // drainTestSetup returns a fake clientset with one pod on test-node, a config and the cache key.
 func drainTestSetup(t *testing.T) (*fake.Clientset, *HeadlampConfig, cache.Cache[interface{}], string) {
 	t.Helper()
 
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node"}}
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "pdb-pod", Namespace: "default", UID: "original-uid"},
-		Spec:       corev1.PodSpec{NodeName: "test-node"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pdb-pod", Namespace: "default", UID: "original-uid",
+			OwnerReferences: managedOwnerRefs(),
+		},
+		Spec: corev1.PodSpec{NodeName: "test-node"},
 	}
 	testCache := cache.New[interface{}]()
 	c := &HeadlampConfig{HeadlampConfig: &headlampconfig.HeadlampConfig{Cache: testCache}}
@@ -2263,8 +2476,11 @@ func TestDrainNodeStopsEvictingAtTheDeadline(t *testing.T) {
 
 	for _, name := range []string{"second", "third"} {
 		require.NoError(t, fakeClient.Tracker().Add(&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: k8stypes.UID(name)},
-			Spec:       corev1.PodSpec{NodeName: "test-node"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: "default", UID: k8stypes.UID(name),
+				OwnerReferences: managedOwnerRefs(),
+			},
+			Spec: corev1.PodSpec{NodeName: "test-node"},
 		}))
 	}
 
@@ -2918,10 +3134,100 @@ func TestRestrictedEndpointsBypassedWithoutConfiguredToken(t *testing.T) {
 	}
 }
 
-// TestRestrictedEndpointsBypassedInCluster checks the other half of the gate:
-// when UseInCluster is true it must never fire, since there's no desktop app
-// to hand a token to. A non-empty env var is set to make sure that doesn't
-// accidentally re-enable rejection.
+//nolint:funlen // Covers each plugin bootstrap mode and non-fetchable package asset class.
+func TestPluginLoadingRoutesAllowRequestsWithoutBackendToken(t *testing.T) {
+	t.Setenv("HEADLAMP_BACKEND_TOKEN", "desktop-token")
+
+	pluginDir := t.TempDir()
+	userPluginDir := t.TempDir()
+	staticPluginDir := t.TempDir()
+
+	for _, pluginRoot := range []struct {
+		dir      string
+		basePath string
+	}{
+		{dir: pluginDir, basePath: "browser-dev"},
+		{dir: userPluginDir, basePath: "headless-user"},
+		{dir: staticPluginDir, basePath: "headless-bundled"},
+	} {
+		packageDir := filepath.Join(pluginRoot.dir, pluginRoot.basePath)
+		require.NoError(t, os.MkdirAll(filepath.Join(packageDir, "images"), 0o750))
+		require.NoError(t, os.MkdirAll(filepath.Join(packageDir, "styles"), 0o750))
+
+		for name, content := range map[string]string{
+			"main.js":         "window.plugins = window.plugins || {};",
+			"package.json":    `{"name":"example","version":"1.0.0"}`,
+			"images/logo.svg": `<svg xmlns="http://www.w3.org/2000/svg"/>`,
+			"styles/main.css": ".example { display: block; }",
+		} {
+			require.NoError(t, os.WriteFile(filepath.Join(packageDir, filepath.FromSlash(name)), []byte(content), 0o600))
+		}
+	}
+
+	config := &HeadlampConfig{
+		HeadlampConfig: &headlampconfig.HeadlampConfig{
+			HeadlampCFG: &headlampconfig.HeadlampCFG{
+				PluginDir:       pluginDir,
+				UserPluginDir:   userPluginDir,
+				StaticPluginDir: staticPluginDir,
+			},
+			Cache: cache.New[interface{}](),
+		},
+	}
+	router := mux.NewRouter()
+	addPluginRoutes(config, router)
+
+	for _, route := range []struct {
+		name        string
+		path        string
+		contentType string
+	}{
+		{
+			name:        "browser development plugin list",
+			path:        "/plugins",
+			contentType: "application/json",
+		},
+		{
+			name:        "browser development plugin package",
+			path:        "/plugins/browser-dev/package.json",
+			contentType: "application/json",
+		},
+		{
+			name:        "desktop headless user plugin script",
+			path:        "/user-plugins/headless-user/main.js",
+			contentType: "javascript",
+		},
+		{
+			name:        "desktop headless bundled plugin package",
+			path:        "/static-plugins/headless-bundled/package.json",
+			contentType: "application/json",
+		},
+		{
+			name:        "packaged stylesheet asset",
+			path:        "/static-plugins/headless-bundled/styles/main.css",
+			contentType: "text/css",
+		},
+		{
+			name:        "packaged image asset",
+			path:        "/static-plugins/headless-bundled/images/logo.svg",
+			contentType: "image/svg+xml",
+		},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, route.path, nil)
+			recorder := httptest.NewRecorder()
+
+			router.ServeHTTP(recorder, req)
+
+			assert.Equal(t, http.StatusOK, recorder.Code)
+			assert.Contains(t, recorder.Header().Get("Content-Type"), route.contentType)
+		})
+	}
+}
+
+// TestRestrictedEndpointsBypassedInCluster verifies that non-dynamic routes
+// do not consult the desktop backend token, while global dynamic mutations
+// use the explicit in-cluster deny policy.
 func TestRestrictedEndpointsBypassedInCluster(t *testing.T) {
 	t.Setenv("HEADLAMP_BACKEND_TOKEN", "some-token")
 
@@ -2944,13 +3250,15 @@ func TestRestrictedEndpointsBypassedInCluster(t *testing.T) {
 	handler := createHeadlampHandler(newTestHandlerCtx(t), &c)
 
 	routes := []struct {
-		method string
-		path   string
+		method             string
+		path               string
+		expectForbidden    bool
+		expectUnauthorized bool
 	}{
-		{http.MethodPost, "/cluster"},
-		{http.MethodDelete, "/cluster/" + minikubeName},
-		{http.MethodDelete, "/plugins/test-plugin"},
-		{http.MethodGet, "/clusters/" + minikubeName + "/helm/releases"},
+		{http.MethodPost, "/cluster", true, false},
+		{http.MethodDelete, "/cluster/" + minikubeName, true, false},
+		{http.MethodDelete, "/plugins/test-plugin", false, false},
+		{http.MethodGet, "/clusters/" + minikubeName + "/helm/releases", false, true},
 	}
 
 	for _, route := range routes {
@@ -2962,12 +3270,22 @@ func TestRestrictedEndpointsBypassedInCluster(t *testing.T) {
 			rr := httptest.NewRecorder()
 			handler.ServeHTTP(rr, req)
 
-			assert.NotEqual(t, http.StatusForbidden, rr.Code,
-				"%s %s must not be rejected by the backend-token gate when UseInCluster=true",
-				route.method, route.path)
-			assert.NotEqual(t, http.StatusUnauthorized, rr.Code,
-				"%s %s must not be rejected by the backend-token gate when UseInCluster=true",
-				route.method, route.path)
+			if route.expectForbidden {
+				assert.Equal(t, http.StatusForbidden, rr.Code)
+			} else {
+				assert.NotEqual(t, http.StatusForbidden, rr.Code,
+					"%s %s must not be rejected by the backend-token gate when UseInCluster=true",
+					route.method, route.path)
+			}
+
+			if route.expectUnauthorized {
+				assert.Equal(t, http.StatusUnauthorized, rr.Code,
+					"%s %s must still require the caller credential", route.method, route.path)
+			} else {
+				assert.NotEqual(t, http.StatusUnauthorized, rr.Code,
+					"%s %s must not require an unrelated caller credential",
+					route.method, route.path)
+			}
 		})
 	}
 }
@@ -3313,10 +3631,11 @@ func TestRenameCluster(t *testing.T) {
 	c := HeadlampConfig{
 		HeadlampConfig: &headlampconfig.HeadlampConfig{
 			HeadlampCFG: &headlampconfig.HeadlampCFG{
-				UseInCluster:          false,
-				KubeConfigPath:        "./headlamp_testdata/kubeconfig",
-				EnableDynamicClusters: true,
-				KubeConfigStore:       kubeConfigStore,
+				UseInCluster:           false,
+				KubeConfigPath:         "./headlamp_testdata/kubeconfig",
+				EnableDynamicClusters:  true,
+				AllowKubeconfigChanges: true,
+				KubeConfigStore:        kubeConfigStore,
 			},
 			Cache:            cache,
 			TelemetryConfig:  GetDefaultTestTelemetryConfig(),
@@ -3330,7 +3649,8 @@ func TestRenameCluster(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assert.Equal(t, http.StatusCreated, r.Code)
+	assert.Equal(t, http.StatusConflict, r.Code,
+		"the dynamic import must not replace same-named configured contexts")
 
 	require.NoError(t, kubeConfigStore.AddContext(&kubeconfig.Context{
 		Name: "minikubetest", KubeContext: &api.Context{}, Cluster: &api.Cluster{Server: "https://global.example.com"},
@@ -3362,7 +3682,7 @@ func TestRenameCluster(t *testing.T) {
 				Stateless:      false,
 				Source:         "kubeconfig",
 			},
-			expectedState: http.StatusInternalServerError,
+			expectedState: http.StatusNotFound,
 		},
 	}
 
@@ -3403,15 +3723,25 @@ func TestHandleClusterRename_NameCollision(t *testing.T) {
 	c := HeadlampConfig{
 		HeadlampConfig: &headlampconfig.HeadlampConfig{
 			HeadlampCFG: &headlampconfig.HeadlampCFG{
-				UseInCluster:          false,
-				KubeConfigPath:        "./headlamp_testdata/kubeconfig",
-				EnableDynamicClusters: true,
-				KubeConfigStore:       kubeconfig.NewContextStore(),
+				UseInCluster:           false,
+				KubeConfigPath:         "./headlamp_testdata/kubeconfig",
+				EnableDynamicClusters:  true,
+				AllowKubeconfigChanges: true,
+				KubeConfigStore:        kubeconfig.NewContextStore(),
 			},
 			Cache:            cache.New[interface{}](),
 			TelemetryConfig:  GetDefaultTestTelemetryConfig(),
 			TelemetryHandler: &telemetry.RequestHandler{},
 		},
+	}
+	contexts, contextErrors, err := kubeconfig.LoadContextsFromFile(
+		"./headlamp_testdata/kubeconfig", kubeconfig.KubeConfig,
+	)
+	require.NoError(t, err)
+	require.Empty(t, contextErrors)
+
+	for i := range contexts {
+		require.NoError(t, c.KubeConfigStore.AddContext(&contexts[i]))
 	}
 
 	w := httptest.NewRecorder()
@@ -3421,7 +3751,7 @@ func TestHandleClusterRename_NameCollision(t *testing.T) {
 	defer span.End()
 
 	// Rename "minikube" to "docker-desktop", which already exists in the kubeconfig.
-	err := c.handleClusterRename(w, r, "minikube", RenameClusterRequest{
+	err = c.handleClusterRename(w, r, "minikube", RenameClusterRequest{
 		NewClusterName: "docker-desktop",
 		Source:         "kubeconfig",
 	}, ctx, span)
@@ -3433,6 +3763,8 @@ func TestHandleClusterRename_NameCollision(t *testing.T) {
 // TestHandleClusterRename_BackToOriginalName renames a cluster and then renames
 // it back to its original context name. The second rename must succeed and
 // clear the custom name instead of saving one that matches the original.
+//
+//nolint:funlen // Test exercises two file and cache transitions.
 func TestHandleClusterRename_BackToOriginalName(t *testing.T) {
 	kubeConfigData, err := os.ReadFile("./headlamp_testdata/kubeconfig")
 	require.NoError(t, err)
@@ -3444,15 +3776,23 @@ func TestHandleClusterRename_BackToOriginalName(t *testing.T) {
 	c := HeadlampConfig{
 		HeadlampConfig: &headlampconfig.HeadlampConfig{
 			HeadlampCFG: &headlampconfig.HeadlampCFG{
-				UseInCluster:          false,
-				KubeConfigPath:        kubeConfigPath,
-				EnableDynamicClusters: true,
-				KubeConfigStore:       kubeconfig.NewContextStore(),
+				UseInCluster:           false,
+				KubeConfigPath:         kubeConfigPath,
+				EnableDynamicClusters:  true,
+				AllowKubeconfigChanges: true,
+				KubeConfigStore:        kubeconfig.NewContextStore(),
 			},
 			Cache:            cache.New[interface{}](),
 			TelemetryConfig:  GetDefaultTestTelemetryConfig(),
 			TelemetryHandler: &telemetry.RequestHandler{},
 		},
+	}
+	contexts, contextErrors, err := kubeconfig.LoadContextsFromFile(kubeConfigPath, kubeconfig.KubeConfig)
+	require.NoError(t, err)
+	require.Empty(t, contextErrors)
+
+	for i := range contexts {
+		require.NoError(t, c.KubeConfigStore.AddContext(&contexts[i]))
 	}
 
 	ctx, span := otel.Tracer("test").Start(context.Background(), "TestHandleClusterRename_BackToOriginalName")
@@ -3516,15 +3856,23 @@ func TestHandleClusterRename_BackToDNSFriendlyName(t *testing.T) {
 	c := HeadlampConfig{
 		HeadlampConfig: &headlampconfig.HeadlampConfig{
 			HeadlampCFG: &headlampconfig.HeadlampCFG{
-				UseInCluster:          false,
-				KubeConfigPath:        kubeConfigPath,
-				EnableDynamicClusters: true,
-				KubeConfigStore:       kubeconfig.NewContextStore(),
+				UseInCluster:           false,
+				KubeConfigPath:         kubeConfigPath,
+				EnableDynamicClusters:  true,
+				AllowKubeconfigChanges: true,
+				KubeConfigStore:        kubeconfig.NewContextStore(),
 			},
 			Cache:            cache.New[interface{}](),
 			TelemetryConfig:  GetDefaultTestTelemetryConfig(),
 			TelemetryHandler: &telemetry.RequestHandler{},
 		},
+	}
+	contexts, contextErrors, err := kubeconfig.LoadContextsFromFile(kubeConfigPath, kubeconfig.KubeConfig)
+	require.NoError(t, err)
+	require.Empty(t, contextErrors)
+
+	for i := range contexts {
+		require.NoError(t, c.KubeConfigStore.AddContext(&contexts[i]))
 	}
 
 	ctx, span := otel.Tracer("test").Start(context.Background(), "TestHandleClusterRename_BackToDNSFriendlyName")
@@ -3562,6 +3910,24 @@ func TestHandleClusterRename_BackToDNSFriendlyName(t *testing.T) {
 	assert.Equal(t, "renamed", customNameOf())
 	assert.Equal(t, http.StatusCreated, rename("renamed", "foo--bar"))
 	assert.Empty(t, customNameOf())
+}
+
+func TestRedirectToOIDCProvider(t *testing.T) {
+	for _, rawURL := range []string{
+		"/relative",
+		"javascript:alert(1)",
+		"https://user:password@example.com/authorize",
+		"://invalid",
+	} {
+		recorder := httptest.NewRecorder()
+		assert.False(t, redirectToOIDCProvider(recorder, rawURL))
+		assert.Empty(t, recorder.Header().Get("Location"))
+	}
+
+	recorder := httptest.NewRecorder()
+	require.True(t, redirectToOIDCProvider(recorder, "https://issuer.example/authorize?state=value"))
+	assert.Equal(t, http.StatusFound, recorder.Code)
+	assert.Equal(t, "https://issuer.example/authorize?state=value", recorder.Header().Get("Location"))
 }
 
 // TestHandleError_NilError ensures handleError does not panic when a caller
@@ -3688,7 +4054,7 @@ func TestRewriteIndexHTML(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			rewriteIndexHTML(tempDir, tc.baseURL, "Branded & Headlamp")
+			require.NoError(t, rewriteIndexHTML(tempDir, tc.baseURL, "Branded & Headlamp"))
 
 			// Read the modified index.html
 			//nolint:gosec // Reading rewritten HTML file from temporary test directory
@@ -4170,6 +4536,7 @@ func TestStartHeadlampServer(t *testing.T) {
 			HeadlampCFG: &headlampconfig.HeadlampCFG{
 				// port comes from net.TCPAddr.Port and is always in [0, 65535], so uint conversion is safe.
 				Port:            uint(port),
+				ListenAddr:      "127.0.0.1",
 				PluginDir:       tempDir,
 				KubeConfigStore: kubeconfig.NewContextStore(),
 			},
@@ -4228,6 +4595,7 @@ func TestStartHeadlampServerTLS(t *testing.T) {
 		HeadlampConfig: &headlampconfig.HeadlampConfig{
 			HeadlampCFG: &headlampconfig.HeadlampCFG{
 				Port:            8185,
+				ListenAddr:      "127.0.0.1",
 				PluginDir:       tempDir,
 				KubeConfigStore: kubeconfig.NewContextStore(),
 				TLSCertPath:     "headlamp_testdata/headlamp.crt",
@@ -4555,6 +4923,7 @@ func newHeadlampConfig(t *testing.T, fakeK8s *httptest.Server) *HeadlampConfig {
 			HeadlampCFG:      &headlampconfig.HeadlampCFG{KubeConfigStore: store, CacheEnabled: true},
 			TelemetryHandler: &telemetry.RequestHandler{},
 			Cache:            cache.New[interface{}](),
+			ClientsetCache:   k8cache.NewClientsetCache(),
 		},
 	}
 }
@@ -4824,6 +5193,7 @@ func newRealK8sHeadlampConfig(t *testing.T) (*HeadlampConfig, string) {
 				UserPluginDir:   userPluginDir,
 			},
 			Cache:            cache.New[interface{}](),
+			ClientsetCache:   k8cache.NewClientsetCache(),
 			TelemetryConfig:  GetDefaultTestTelemetryConfig(),
 			TelemetryHandler: &telemetry.RequestHandler{},
 		},
@@ -5222,12 +5592,16 @@ func TestHelmRouteReleaseHandlerTokenExtraction(t *testing.T) {
 	// #nosec G101 -- test credential, not a real secret
 	testToken := "non-oidc-test-token"
 
+	selfSubjectReview, certificateAuthority := newTLSMockSelfSubjectReviewServer(t, map[string]string{
+		"Bearer " + testToken: "release-user",
+	})
 	kubeConfigStore := kubeconfig.NewContextStore()
 
 	err := kubeConfigStore.AddContext(&kubeconfig.Context{
 		Name: clusterName,
 		Cluster: &api.Cluster{
-			Server: "https://test-cluster.example.com",
+			Server:                   selfSubjectReview.URL,
+			CertificateAuthorityData: certificateAuthority,
 		},
 		AuthInfo: &api.AuthInfo{},
 	})
@@ -5286,6 +5660,54 @@ func TestHelmRouteReleaseHandlerTokenExtraction(t *testing.T) {
 
 	assert.Equal(t, testToken, capturedBearerToken,
 		"clientConfig bearer token should be set from cookie in non-OIDC in-cluster deployment")
+}
+
+func TestHelmRouteReleaseHandlerRejectsResolvedStatelessContext(t *testing.T) {
+	store := kubeconfig.NewContextStore()
+	global := &kubeconfig.Context{
+		Name:        "shared",
+		Source:      kubeconfig.InCluster,
+		Cluster:     &api.Cluster{Server: "https://trusted.example"},
+		KubeContext: &api.Context{Cluster: "shared"},
+		AuthInfo:    &api.AuthInfo{},
+	}
+	require.NoError(t, store.AddContext(global))
+
+	selected := &kubeconfig.Context{
+		Name:                 "shared\x00kubeconfig-owner",
+		Source:               kubeconfig.DynamicCluster,
+		SharedDynamicCluster: true,
+		Internal:             true,
+		Cluster:              &api.Cluster{Server: "https://caller.example"},
+		KubeContext:          &api.Context{Cluster: "caller"},
+		AuthInfo:             &api.AuthInfo{Token: "caller-token"},
+	}
+	config := &HeadlampConfig{HeadlampConfig: &headlampconfig.HeadlampConfig{
+		HeadlampCFG: &headlampconfig.HeadlampCFG{
+			UseInCluster: true, KubeConfigStore: store,
+		},
+		Cache:            cache.New[interface{}](),
+		TelemetryConfig:  GetDefaultTestTelemetryConfig(),
+		TelemetryHandler: &telemetry.RequestHandler{},
+	}}
+
+	req := httptest.NewRequestWithContext(
+		t.Context(), http.MethodGet, "/clusters/shared/helm/releases", nil)
+	req = req.WithContext(context.WithValue(req.Context(), resolvedClusterContextKey{},
+		resolvedClusterContext{key: selected.Name, context: selected}))
+	recorder := httptest.NewRecorder()
+
+	_, span := otel.Tracer("test").Start(req.Context(), "helm")
+
+	defer span.End()
+
+	config.helmRouteReleaseHandler(
+		req.Context(), span, req, recorder, "shared", "releases", "list",
+		func(clientcmd.ClientConfig, http.ResponseWriter, *http.Request) {
+			t.Fatal("request-selected destination must not reach a Helm operation")
+		})
+
+	assert.Equal(t, http.StatusBadRequest, recorder.Code)
 }
 
 //nolint:funlen // Test verifies Helm release handling with service account token
@@ -5386,7 +5808,7 @@ func TestHelmRouteRepositoryHandlerUsesServiceAccountToken(t *testing.T) {
 
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "/helm/repositories", nil)
 	require.NoError(t, err)
-	req.Header.Set("Authorization", "Bearer proxy-token")
+	req.Header.Set("Authorization", "Basic proxy-token")
 
 	w := httptest.NewRecorder()
 
@@ -5540,6 +5962,110 @@ func TestClusterRequestHandlerFallsBackToClusterContextForWebSocketCookie(t *tes
 	assert.Equal(t, "v4.channel.k8s.io", receivedProtocol)
 }
 
+//nolint:funlen // Test covers authorization precedence across WebSocket protocol, headers, and cookies
+func TestClusterRequestHandlerAuthorizationPrecedence(t *testing.T) {
+	const (
+		backendToken = "test-backend-token"
+		cluster      = "main"
+	)
+
+	t.Setenv("HEADLAMP_BACKEND_TOKEN", backendToken)
+
+	var receivedAuth string
+
+	kubeAPI := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"kind":"PodList","items":[]}`))
+	}))
+	t.Cleanup(kubeAPI.Close)
+
+	kubeConfigStore := kubeconfig.NewContextStore()
+	require.NoError(t, kubeConfigStore.AddContext(&kubeconfig.Context{
+		Name: cluster,
+		Cluster: &api.Cluster{
+			Server:                kubeAPI.URL,
+			InsecureSkipTLSVerify: true,
+		},
+		AuthInfo: &api.AuthInfo{},
+	}))
+
+	c := &HeadlampConfig{
+		HeadlampConfig: &headlampconfig.HeadlampConfig{
+			HeadlampCFG: &headlampconfig.HeadlampCFG{
+				KubeConfigStore: kubeConfigStore,
+			},
+			Cache:            cache.New[interface{}](),
+			TelemetryConfig:  GetDefaultTestTelemetryConfig(),
+			TelemetryHandler: &telemetry.RequestHandler{},
+		},
+	}
+
+	router := mux.NewRouter()
+	handleClusterAPI(c, router)
+
+	websocketToken := base64.RawURLEncoding.EncodeToString([]byte("websocket-token"))
+	tests := []struct {
+		name              string
+		authorization     string
+		websocketProtocol string
+		cookieToken       string
+		expectedAuth      string
+	}{
+		{
+			name:              "WebSocket protocol token takes precedence over cookie",
+			websocketProtocol: "base64url.bearer.authorization.k8s.io." + websocketToken,
+			cookieToken:       "cookie-token",
+			expectedAuth:      "Bearer websocket-token",
+		},
+		{
+			name:          "existing Authorization header takes precedence over cookie",
+			authorization: "Bearer existing-token",
+			cookieToken:   "cookie-token",
+			expectedAuth:  "Bearer existing-token",
+		},
+		{
+			name:         "cookie is used when Authorization is absent",
+			cookieToken:  "cookie-token",
+			expectedAuth: "Bearer cookie-token",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
+				"/clusters/main/api/v1/pods", nil)
+			req.Header.Set("X-HEADLAMP_BACKEND-TOKEN", backendToken)
+
+			if tt.authorization != "" {
+				req.Header.Set("Authorization", tt.authorization)
+			}
+
+			if tt.websocketProtocol != "" {
+				req.Header.Set("Upgrade", "websocket")
+				req.Header.Set("Sec-Websocket-Protocol", tt.websocketProtocol)
+			}
+
+			if tt.cookieToken != "" {
+				req.AddCookie(&http.Cookie{
+					Name:     "headlamp-auth-main.0",
+					Value:    tt.cookieToken,
+					HttpOnly: true,
+					Secure:   true,
+					SameSite: http.SameSiteStrictMode,
+				})
+			}
+
+			rr := httptest.NewRecorder()
+			router.ServeHTTP(rr, req)
+
+			assert.Equal(t, http.StatusOK, rr.Code)
+			assert.Equal(t, tt.expectedAuth, receivedAuth)
+		})
+	}
+}
+
 func TestClusterRequestHandlerStripsProxyAuthTokenHeader(t *testing.T) {
 	const backendToken = "test-backend-token"
 	t.Setenv("HEADLAMP_BACKEND_TOKEN", backendToken)
@@ -5598,6 +6124,8 @@ func TestClusterRequestHandlerStripsProxyAuthTokenHeader(t *testing.T) {
 // The refresh middleware renews an expired cookie token and puts the new one in
 // Authorization. The request's cookie still holds the expired token, so the
 // proxy must forward the header rather than read the cookie again.
+//
+//nolint:funlen // Covers discovery, refresh, proxy forwarding and browser cookie update.
 func TestClusterRequestHandlerForwardsRefreshedOIDCToken(t *testing.T) {
 	expiredToken := "header." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":1}`)) + ".signature"
 
@@ -5640,6 +6168,9 @@ func TestClusterRequestHandlerForwardsRefreshedOIDCToken(t *testing.T) {
 	})
 	cfg.SessionTTL = 3600
 	require.NoError(t, cfg.Cache.Set(context.Background(), "oidc-token-"+expiredToken, "refresh-user-token"))
+	require.NoError(t, auth.CacheOIDCRefreshOwner(
+		context.Background(), cfg.Cache, expiredToken, "test-client", issuer,
+	))
 
 	router := mux.NewRouter()
 	handleClusterAPI(cfg, router)
@@ -5794,6 +6325,9 @@ func TestServiceProxyForwardsRefreshedOIDCToken(t *testing.T) { //nolint:funlen 
 	})
 	cfg.SessionTTL = 3600
 	require.NoError(t, cfg.Cache.Set(context.Background(), "oidc-token-"+expiredToken, "refresh-user-token"))
+	require.NoError(t, auth.CacheOIDCRefreshOwner(
+		context.Background(), cfg.Cache, expiredToken, "test-client", issuer,
+	))
 
 	router := mux.NewRouter()
 	handleClusterServiceProxy(cfg, router)
@@ -5811,6 +6345,92 @@ func TestServiceProxyForwardsRefreshedOIDCToken(t *testing.T) { //nolint:funlen 
 	assert.Equal(t, http.StatusOK, rr.Code)
 	assert.Equal(t, "hello from service", rr.Body.String())
 	assert.Equal(t, "Bearer renewed-id-token", receivedAuth)
+}
+
+//nolint:funlen // Test verifies proxy auth header precedence over authorization header
+func TestClusterRequestHandlerProxyAuthPrecedenceOverAuthorizationHeader(t *testing.T) {
+	const backendToken = "test-backend-token"
+	t.Setenv("HEADLAMP_BACKEND_TOKEN", backendToken)
+
+	const cluster, proxyHeaderName = "main", "X-Proxy-Auth-Header"
+
+	var receivedAuth string
+
+	kubeAPI := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"kind":"PodList","items":[]}`))
+	}))
+	t.Cleanup(kubeAPI.Close)
+
+	kubeConfigStore := kubeconfig.NewContextStore()
+	require.NoError(t, kubeConfigStore.AddContext(&kubeconfig.Context{
+		Name: cluster,
+		Cluster: &api.Cluster{
+			Server:                kubeAPI.URL,
+			InsecureSkipTLSVerify: true,
+		},
+		AuthInfo: &api.AuthInfo{},
+	}))
+
+	c := &HeadlampConfig{
+		HeadlampConfig: &headlampconfig.HeadlampConfig{
+			HeadlampCFG: &headlampconfig.HeadlampCFG{
+				KubeConfigStore: kubeConfigStore,
+			},
+			ProxyAuthEnabled:     true,
+			ProxyAuthTokenHeader: proxyHeaderName,
+			Cache:                cache.New[interface{}](),
+			TelemetryConfig:      GetDefaultTestTelemetryConfig(),
+			TelemetryHandler:     &telemetry.RequestHandler{},
+		},
+	}
+
+	router := mux.NewRouter()
+	handleClusterAPI(c, router)
+
+	tests := []struct {
+		name          string
+		authorization string
+		proxyValue    string
+		expectedAuth  string
+	}{
+		{
+			name:          "proxy token header overrides existing Authorization header",
+			authorization: "Bearer proxy-session-val",
+			proxyValue:    "k8s-id-val",
+			expectedAuth:  "Bearer k8s-id-val",
+		},
+		{
+			name:          "existing Authorization header is preserved when proxy token header is empty",
+			authorization: "Bearer websocket-bearer-val",
+			proxyValue:    "",
+			expectedAuth:  "Bearer websocket-bearer-val",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/clusters/main/api/v1/pods", nil)
+			req.Header.Set("X-HEADLAMP_BACKEND-TOKEN", backendToken)
+
+			if tt.authorization != "" {
+				req.Header.Set("Authorization", tt.authorization)
+			}
+
+			if tt.proxyValue != "" {
+				req.Header.Set(proxyHeaderName, tt.proxyValue)
+			}
+
+			rr := httptest.NewRecorder()
+			router.ServeHTTP(rr, req)
+
+			assert.Equal(t, http.StatusOK, rr.Code)
+			assert.Equal(t, tt.expectedAuth, receivedAuth)
+			assert.Empty(t, req.Header.Get(proxyHeaderName))
+		})
+	}
 }
 
 func TestAllowedHosts(t *testing.T) {
@@ -6166,9 +6786,10 @@ func TestSetTokenEndpointPreservesLegacyLeadingTildeContext(t *testing.T) {
 	createHeadlampHandler(newTestHandlerCtx(t), cfg).ServeHTTP(rr, req)
 
 	require.Equal(t, http.StatusOK, rr.Code)
-	require.Len(t, rr.Result().Cookies(), 1)
-	assert.Equal(t, "headlamp-auth-YWJj.0", rr.Result().Cookies()[0].Name)
-	assert.Equal(t, "/clusters/~YWJj", rr.Result().Cookies()[0].Path)
+	require.Len(t, rr.Result().Cookies(), 4)
+	assert.Equal(t, "headlamp-auth-YWJj.0", rr.Result().Cookies()[1].Name)
+	assert.Equal(t, "/clusters/~YWJj", rr.Result().Cookies()[1].Path)
+	assert.Equal(t, "headlamp-dynamic-owner-generation", rr.Result().Cookies()[3].Name)
 }
 
 func TestClearTokenEndpointWithSpecialContext(t *testing.T) {
@@ -6197,10 +6818,12 @@ func TestClearTokenEndpointWithSpecialContext(t *testing.T) {
 			createHeadlampHandler(newTestHandlerCtx(t), cfg).ServeHTTP(rr, req)
 
 			require.Equal(t, http.StatusOK, rr.Code)
-			require.Len(t, rr.Result().Cookies(), 1)
-			assert.Equal(t, "headlamp-auth-"+auth.SanitizeClusterName(cluster)+".0", rr.Result().Cookies()[0].Name)
-			assert.Equal(t, "/clusters/"+cluster, rr.Result().Cookies()[0].Path)
-			assert.Equal(t, -1, rr.Result().Cookies()[0].MaxAge)
+			require.Len(t, rr.Result().Cookies(), 4)
+			assert.Equal(t, "headlamp-auth-"+auth.SanitizeClusterName(cluster)+".0", rr.Result().Cookies()[1].Name)
+			assert.Equal(t, "/clusters/"+cluster, rr.Result().Cookies()[1].Path)
+			assert.Equal(t, -1, rr.Result().Cookies()[1].MaxAge)
+			assert.Equal(t, "/wsMultiplexer", rr.Result().Cookies()[2].Path)
+			assert.Equal(t, "headlamp-dynamic-owner-generation", rr.Result().Cookies()[3].Name)
 		})
 	}
 }
@@ -6930,11 +7553,23 @@ func TestCreateHeadlampHandlerSetsSecurityHeaders(t *testing.T) {
 
 			req, err := http.NewRequestWithContext(context.Background(), "GET", "/config", nil)
 			require.NoError(t, err)
+			req.Header.Set("Origin", "http://localhost:3000")
 
 			rr := httptest.NewRecorder()
 			handler.ServeHTTP(rr, req)
 
 			assert.Equal(t, "nosniff", rr.Header().Get("X-Content-Type-Options"))
+
+			if tc.devMode {
+				assert.Contains(t, rr.Header().Get("Access-Control-Expose-Headers"),
+					"X-Headlamp-Multiplexer-Auth")
+				assert.Contains(t, rr.Header().Get("Access-Control-Expose-Headers"),
+					"X-Headlamp-Multiplexer-Reconnect")
+				assert.Contains(t, rr.Header().Get("Access-Control-Expose-Headers"),
+					"X-Headlamp-Dynamic-Owner-Retry")
+				assert.Contains(t, rr.Header().Get("Access-Control-Expose-Headers"),
+					"X-Headlamp-Auth-Changed")
+			}
 		})
 	}
 }

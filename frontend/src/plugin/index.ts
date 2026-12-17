@@ -26,7 +26,6 @@ import * as MuiMaterial from '@mui/material';
 import * as MuiMaterialStyles from '@mui/material/styles';
 import { styled } from '@mui/system';
 import * as Lodash from 'lodash';
-import * as MonacoEditor from 'monaco-editor';
 import * as Notistack from 'notistack';
 import * as React from 'react';
 import * as ReactJSX from 'react/jsx-runtime';
@@ -68,7 +67,7 @@ import {
 import { fetchPluginResource } from './fetchPluginResource';
 import { Headlamp, Plugin } from './lib';
 import { changePluginLanguage, initializePluginI18n } from './pluginI18n';
-import { useTranslation } from './pluginI18n';
+import { getPluginTranslation, useTranslation } from './pluginI18n';
 import { PluginInfo } from './pluginsSlice';
 import Registry, * as registryToExport from './registry';
 import { getInfoForRunningPlugins, identifyPackages, runPlugin, runPluginProps } from './runPlugin';
@@ -81,7 +80,6 @@ window.pluginLib = {
     // required for compatibility with plugins built with webpack
     __esModule: true,
   },
-  MonacoEditor,
   K8s,
   Crd: {
     ...Crd,
@@ -117,6 +115,7 @@ window.pluginLib = {
   Headlamp,
   Plugin,
   useTranslation,
+  getPluginTranslation,
   ...registryToExport,
   Activity,
   stateless,
@@ -151,6 +150,42 @@ export async function beforePluginStartupDeadline<T>(
   });
 
   return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timeout));
+}
+
+// Plugins built with headlamp-plugin get `monaco-editor` from `pluginLib.MonacoEditor`.
+// Match the property being read, on pluginLib or an alias of it, rather than the name
+// alone: unminified plugins can have local variables named MonacoEditor.
+const MONACO_EDITOR_PROPERTY = /\.\s*MonacoEditor\b|\[\s*(['"`])MonacoEditor\1\s*\]/;
+
+/**
+ * Loads monaco-editor into `pluginLib.MonacoEditor` when a plugin about to run reads it.
+ *
+ * Headlamp's own editors load Monaco separately, so this keeps the large module
+ * out of startup unless a plugin needs it.
+ *
+ * @param sources Source code of the plugins about to run.
+ * @param deadline Time by which plugin startup must finish.
+ */
+export async function loadMonacoEditorForPlugins(sources: string[], deadline: number) {
+  if (
+    window.pluginLib.MonacoEditor ||
+    !sources.some(source => MONACO_EDITOR_PROPERTY.test(source))
+  ) {
+    return;
+  }
+
+  // Give up after half the remaining startup time, so other plugins can still
+  // finish loading if Monaco stalls.
+  const monacoDeadline = Date.now() + remainingStartupTime(deadline) / 2;
+
+  try {
+    window.pluginLib.MonacoEditor = await beforePluginStartupDeadline(
+      import('monaco-editor'),
+      monacoDeadline
+    );
+  } catch (error) {
+    console.error('Failed to load monaco-editor for plugins:', error);
+  }
 }
 
 /**
@@ -773,6 +808,7 @@ export async function fetchAndExecutePlugins(
     return 0;
   });
 
+  await loadMonacoEditorForPlugins(sourcesToExecute, deadline);
   infoForRunningPlugins.forEach(runPluginInner);
 
   // Initialize plugin i18n after plugins are loaded
@@ -782,13 +818,24 @@ export async function fetchAndExecutePlugins(
 }
 
 /**
- * Initialize i18n for all plugins that have i18n configuration
+ * Initialize i18n for all plugins that have i18n configuration.
+ *
+ * @param packageInfos Metadata for the plugins being loaded.
+ * @param pluginPaths Resource directories corresponding to `packageInfos`.
+ * @param deadline Time by which plugin initialization must finish.
+ * @returns A promise that resolves after every plugin is initialized.
  */
 async function initializePluginsI18n(
   packageInfos: PluginInfo[],
   pluginPaths: string[],
   deadline: number
 ) {
+  // Set up language change synchronization before loading, so plugins that
+  // finish early still follow a switch made while later ones load.
+  i18next.on('languageChanged', language => {
+    changePluginLanguage(language);
+  });
+
   for (let i = 0; i < packageInfos.length; i++) {
     const packageInfo = packageInfos[i];
     const pluginPath = pluginPaths[i];
@@ -798,11 +845,6 @@ async function initializePluginsI18n(
       deadline
     );
   }
-
-  // Set up language change synchronization
-  i18next.on('languageChanged', language => {
-    changePluginLanguage(language);
-  });
 }
 
 /**

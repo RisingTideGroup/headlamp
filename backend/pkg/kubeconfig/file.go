@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -31,6 +33,34 @@ import (
 )
 
 const timeoutForLock = 30 * time.Second
+
+var kubeConfigOperationLocks sync.Map
+
+// withKubeConfigLocks orders in-process reload publication with writes without
+// requiring read-only kubeconfig directories to support a writable lock file.
+func withKubeConfigLocks(paths string, action func() error) error {
+	configPaths := splitKubeConfigPath(paths)
+	for index, path := range configPaths {
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			return err
+		}
+
+		configPaths[index] = absolute
+	}
+
+	slices.Sort(configPaths)
+	configPaths = slices.Compact(configPaths)
+
+	for _, path := range configPaths {
+		value, _ := kubeConfigOperationLocks.LoadOrStore(path, &sync.Mutex{})
+		lock := value.(*sync.Mutex)
+		lock.Lock()
+		defer lock.Unlock()
+	}
+
+	return action()
+}
 
 // lockKubeConfigFile acquires an exclusive file lock on configPath + ".lock",
 // blocking up to the deadline in ctx. It returns whether the lock was acquired,
@@ -47,9 +77,91 @@ func lockKubeConfigFile(ctx context.Context, configPath string) (bool, *flock.Fl
 	return locked, fileLock, err
 }
 
+// ModifyConfigFile holds the shared file lock across loading, modifying, writing
+// and publishing the committed kubeconfig to optional callbacks.
+func ModifyConfigFile(
+	path string, modify func(*clientcmdapi.Config) error, committed ...func(*clientcmdapi.Config) error,
+) error {
+	return withKubeConfigLocks(path, func() error {
+		return modifyConfigFile(path, modify, committed...)
+	})
+}
+
+// modifyConfigFile is ModifyConfigFile for callers already holding the
+// in-process lock for path. It takes the cross-process file lock itself.
+func modifyConfigFile(
+	path string, modify func(*clientcmdapi.Config) error, committed ...func(*clientcmdapi.Config) error,
+) error {
+	lockCtx, cancel := context.WithTimeout(context.Background(), timeoutForLock)
+	defer cancel()
+
+	locked, fileLock, err := lockKubeConfigFile(lockCtx, path)
+	if err == nil && locked {
+		defer func() {
+			if unlockErr := fileLock.Unlock(); unlockErr != nil {
+				logger.Log(logger.LevelError, nil, unlockErr, "unlocking kubeconfig file")
+			}
+		}()
+	}
+
+	if err != nil || !locked {
+		if err == nil {
+			err = fmt.Errorf("failed to acquire file lock for %q within %s", path, timeoutForLock)
+		}
+
+		return fmt.Errorf("locking kubeconfig file %q: %w", path, err)
+	}
+
+	config, err := clientcmd.LoadFromFile(path)
+	if err != nil {
+		return err
+	}
+
+	original := config.DeepCopy()
+
+	if err := modify(config); err != nil {
+		return err
+	}
+
+	if err := clientcmd.WriteToFile(*config, path); err != nil {
+		return err
+	}
+
+	for _, publish := range committed {
+		if err := publish(config); err != nil {
+			rollbackErr := clientcmd.WriteToFile(*original, path)
+			if rollbackErr != nil {
+				return errors.Join(err, fmt.Errorf("rolling back kubeconfig: %w", rollbackErr))
+			}
+
+			return err
+		}
+	}
+
+	return nil
+}
+
 // WriteToFile writes the given config to the kubeconfig file.
 // If the config file already exists, the new config is merged into it.
 func WriteToFile(config clientcmdapi.Config, path string) error {
+	return writeToFile(config, path, false)
+}
+
+// ErrKubeconfigEntryExists reports that a non-replacing import would overwrite
+// an existing cluster, user, or context definition.
+var ErrKubeconfigEntryExists = errors.New("kubeconfig entry already exists")
+
+// WriteToFileIfAbsent merges only entries that do not already exist.
+func WriteToFileIfAbsent(config clientcmdapi.Config, path string) error {
+	return writeToFile(config, path, true)
+}
+
+// writeToFile merges config into the kubeconfig file named "config" in the
+// directory path, creating it if needed, while holding the file lock. When
+// rejectExisting is true, incoming clusters and users whose names exist on
+// disk are renamed, and an existing context name returns
+// ErrKubeconfigEntryExists instead of being replaced.
+func writeToFile(config clientcmdapi.Config, path string, rejectExisting bool) error {
 	configFile := filepath.Join(path, "config")
 
 	lockCtx, cancel := context.WithTimeout(context.Background(), timeoutForLock)
@@ -73,7 +185,19 @@ func WriteToFile(config clientcmdapi.Config, path string) error {
 	}
 
 	// If a config file already exists, merge the new config into it.
+	//nolint:nestif // Locking and non-replacing validation must share this atomic merge boundary.
 	if _, err := os.Stat(configFile); err == nil {
+		if rejectExisting {
+			existing, loadErr := clientcmd.LoadFromFile(configFile)
+			if loadErr != nil {
+				return loadErr
+			}
+
+			if err := namespaceConflictingKubeconfigEntries(&config, existing); err != nil {
+				return err
+			}
+		}
+
 		merged, mergeErr := mergeWithExisting(config, path, configFile)
 		if mergeErr != nil {
 			return mergeErr
@@ -83,6 +207,75 @@ func WriteToFile(config clientcmdapi.Config, path string) error {
 	}
 
 	return clientcmd.WriteToFile(config, configFile)
+}
+
+// namespaceConflictingKubeconfigEntries renames incoming clusters and users
+// whose names exist in existing, updating incoming contexts to match, so an
+// import cannot replace stored credentials. It returns
+// ErrKubeconfigEntryExists when an incoming context name already exists.
+func namespaceConflictingKubeconfigEntries(
+	incoming, existing *clientcmdapi.Config,
+) error {
+	clusterRenames := map[string]string{}
+
+	for name, cluster := range incoming.Clusters {
+		if _, found := existing.Clusters[name]; !found {
+			continue
+		}
+
+		replacement := availableKubeconfigEntryName(
+			name, existing.Clusters, incoming.Clusters)
+		delete(incoming.Clusters, name)
+		incoming.Clusters[replacement] = cluster
+		clusterRenames[name] = replacement
+	}
+
+	authRenames := map[string]string{}
+
+	for name, authInfo := range incoming.AuthInfos {
+		if _, found := existing.AuthInfos[name]; !found {
+			continue
+		}
+
+		replacement := availableKubeconfigEntryName(
+			name, existing.AuthInfos, incoming.AuthInfos)
+		delete(incoming.AuthInfos, name)
+		incoming.AuthInfos[replacement] = authInfo
+		authRenames[name] = replacement
+	}
+
+	for name, context := range incoming.Contexts {
+		if _, found := existing.Contexts[name]; found {
+			return fmt.Errorf("%w: context %q", ErrKubeconfigEntryExists, name)
+		}
+
+		if replacement, found := clusterRenames[context.Cluster]; found {
+			context.Cluster = replacement
+		}
+
+		if replacement, found := authRenames[context.AuthInfo]; found {
+			context.AuthInfo = replacement
+		}
+	}
+
+	return nil
+}
+
+// availableKubeconfigEntryName returns the first name of the form
+// name-headlamp-N used in neither existing nor incoming.
+func availableKubeconfigEntryName[T any](
+	name string,
+	existing, incoming map[string]T,
+) string {
+	for suffix := 1; ; suffix++ {
+		candidate := fmt.Sprintf("%s-headlamp-%d", name, suffix)
+		_, existsOnDisk := existing[candidate]
+
+		_, existsInUpload := incoming[candidate]
+		if !existsOnDisk && !existsInUpload {
+			return candidate
+		}
+	}
 }
 
 // mergeWithExisting writes config to a temp file, then loads and merges

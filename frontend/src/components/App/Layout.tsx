@@ -21,37 +21,26 @@ import Container from '@mui/material/Container';
 import CssBaseline from '@mui/material/CssBaseline';
 import Link from '@mui/material/Link';
 import { styled } from '@mui/material/styles';
-import { Dispatch, UnknownAction } from '@reduxjs/toolkit';
 import { useQuery } from '@tanstack/react-query';
-import { isEqual } from 'lodash';
 import { useEffect, useRef } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { useDispatch } from 'react-redux';
 import { useLocation } from 'react-router-dom';
 import {
   getTrustedBackstageOrigins,
-  setRuntimeBackstageOrigins,
   setupBackstageMessageReceiver,
 } from '../../helpers/backstageMessageReceiver';
 import { isBackstage } from '../../helpers/isBackstage';
 import { getCluster } from '../../lib/cluster';
 import { getSelectedClusters } from '../../lib/cluster';
 import { useCluster, useClustersConf, useSelectedClusters } from '../../lib/k8s';
-import { request } from '../../lib/k8s/api/v1/clusterRequests';
-import { Cluster } from '../../lib/k8s/cluster';
 import { getSavedNamespaces } from '../../lib/storage';
 import { getUserSelectedThemeName } from '../../lib/themes';
-import { setConfig } from '../../redux/configSlice';
-import { ConfigState } from '../../redux/configSlice';
 import { setNamespaceFilter } from '../../redux/filterSlice';
 import { useTypedSelector } from '../../redux/hooks';
-import store from '../../redux/stores/store';
 import { useUIPanelsGroupedBySide } from '../../redux/uiSlice';
-import { setAdminSettings } from '../../settings/adminSettingsSlice';
 import { useClusterDefinedSettings } from '../../settings/fetchClusterSettings';
-import { parseAdminSettings } from '../../settings/parseAdminSettings';
 import { useSetting } from '../../settings/useAdminSettings';
-import { fetchStatelessClusterKubeConfigs, isEqualClusterConfigs } from '../../stateless/';
 import { ActivitiesRenderer } from '../activity/Activity';
 import { ErrorPage, Loader } from '../common';
 import ActionsNotifier from '../common/ActionsNotifier';
@@ -61,6 +50,7 @@ import Sidebar, { NavigationTabs } from '../Sidebar';
 import AllowedNamespacesSelectorGate, {
   AllowedNamespacesSelectorProvider,
 } from './AllowedNamespacesSelectorGate';
+import { fetchClusterConfig } from './fetchClusterConfig';
 import ResourceShortcuts from './ResourceShortcuts';
 import RouteSwitcher from './RouteSwitcher';
 import ShortcutsSettings from './Settings/ShortcutsSettings';
@@ -71,7 +61,6 @@ import VersionDialog from './VersionDialog';
 export interface LayoutProps {}
 
 const CLUSTER_FETCH_INTERVAL = 10 * 1000; // ms
-const CONFIG_FETCH_TIMEOUT_MS = 30 * 1000;
 
 function ClusterNotFoundPopup({ cluster }: { cluster?: string }) {
   const problemCluster = cluster || getCluster();
@@ -104,124 +93,11 @@ function ClusterNotFoundPopup({ cluster }: { cluster?: string }) {
 const Div = styled('div')``;
 const Main = styled('main')``;
 
-/**
- * Merges the new cluster with the current cluster.
- * Stateless clusters are merged with the current cluster.
- * It also preserves the useToken property.
- * @param newConfig - The new cluster config.
- * @param currentClusters - The current cluster config.
- * @param statelessClusters - The stateless cluster config.
- * @returns The merged cluster config.
- */
-function mergeClusterConfigs(
-  newClusters: Record<string, any>,
-  currentClusters: Record<string, any>,
-  statelessClusters: Record<string, any> | null
-): Record<string, any> {
-  const mergedClusters = { ...newClusters };
-
-  // Merge stateless clusters
-  if (statelessClusters) {
-    Object.entries(statelessClusters).forEach(([key, cluster]) => {
-      if (!mergedClusters[key]) {
-        mergedClusters[key] = cluster;
-      }
-    });
-  }
-
-  // Preserve useToken property
-  Object.entries(mergedClusters).forEach(([key, cluster]) => {
-    if (currentClusters[key]?.useToken !== undefined) {
-      mergedClusters[key] = {
-        ...cluster,
-        useToken: currentClusters[key].useToken,
-      };
-    }
-  });
-
-  return mergedClusters;
-}
-
 declare global {
   interface Window {
     clusterConfigFetchHandler: number;
   }
 }
-
-/**
- * Fetches the cluster config from the backend and updates the redux store
- * if the present stored config is different from the fetched one.
- */
-const fetchConfig = (dispatch: Dispatch<UnknownAction>) => {
-  const clusters = store.getState().config.clusters;
-  const statelessClusters = store.getState().config.statelessClusters;
-  const currentBackstageOrigin = store.getState().config.backstageOrigin ?? '';
-
-  return request('/config', { timeout: CONFIG_FETCH_TIMEOUT_MS }, false, false).then(config => {
-    const clustersToConfig: ConfigState['clusters'] = {};
-    config?.clusters.forEach((cluster: Cluster) => {
-      clustersToConfig[cluster.name] = cluster;
-    });
-
-    const nextBackstageOrigin = config?.backstageOrigin ?? '';
-    setRuntimeBackstageOrigins(nextBackstageOrigin);
-
-    const configToStore = {
-      ...config,
-      clusterSources: config.clusterSources ?? [],
-      clusters: clustersToConfig,
-      oidcAutoLogin: config.oidcAutoLogin,
-      backstageOrigin: nextBackstageOrigin,
-    };
-
-    if (clusters === null) {
-      dispatch(setConfig(configToStore));
-    } else {
-      // Check if the config is different
-      const configDifferent =
-        isEqualClusterConfigs(clusters, clustersToConfig) ||
-        currentBackstageOrigin !== nextBackstageOrigin ||
-        !isEqual(store.getState().config.clusterSources, configToStore.clusterSources);
-
-      if (configDifferent) {
-        // Merge the new config with the current config
-        const mergedClusters = mergeClusterConfigs(
-          configToStore.clusters,
-          clusters,
-          statelessClusters
-        );
-        dispatch(
-          setConfig({
-            ...configToStore,
-            clusters: mergedClusters,
-          })
-        );
-      }
-    }
-
-    if (config?.adminSettings) {
-      dispatch(setAdminSettings(parseAdminSettings(config.adminSettings)));
-    }
-
-    dispatch(
-      applyBackendThemeConfig({
-        defaultLightTheme: config?.defaultLightTheme,
-        defaultDarkTheme: config?.defaultDarkTheme,
-        forceTheme: config?.forceTheme,
-      })
-    );
-
-    /**
-     * Fetches the stateless cluster config from the indexDB and then sends the backend to parse it
-     * only if the stateless cluster config is enabled in the backend.
-     */
-    if (config?.isDynamicClusterEnabled) {
-      fetchStatelessClusterKubeConfigs(dispatch);
-    }
-
-    return configToStore;
-  });
-};
 
 const disableBackendLoader = true;
 
@@ -233,7 +109,11 @@ export default function Layout({}: LayoutProps) {
   const isFullWidth = useTypedSelector(state => state.ui.isFullWidth);
   const { t } = useTranslation();
   const allClusters = useClustersConf();
-  const location = useLocation();
+  // Browser-stored clusters load after the server configuration. A cluster joining later
+  // could make a mounted route wait for namespace discovery again and lose its state.
+  const areStatelessClustersLoading = useTypedSelector(
+    state => state.config.isDynamicClusterEnabled && state.config.statelessClusters === null
+  );
 
   useClusterDefinedSettings();
 
@@ -271,7 +151,7 @@ export default function Layout({}: LayoutProps) {
     error,
   } = useQuery({
     queryKey: ['cluster-fetch'],
-    queryFn: () => fetchConfig(dispatch),
+    queryFn: () => fetchClusterConfig(dispatch),
     retry: false,
     refetchInterval: disableBackendLoader
       ? CLUSTER_FETCH_INTERVAL
@@ -320,11 +200,8 @@ export default function Layout({}: LayoutProps) {
   }, [backstageOrigin]);
 
   const selectedClusters = useSelectedClusters();
-  const { pathname } = location;
-  const configuredClusters = pathname.startsWith('/project/') ? Object.keys(allClusters || {}) : [];
-  const clustersToResolve = [
-    ...new Set([...configuredClusters, cluster || '', ...selectedClusters].filter(Boolean)),
-  ];
+  const { pathname } = useLocation();
+  const clustersToResolve = [...new Set([cluster || '', ...selectedClusters].filter(Boolean))];
 
   const urlClusters = getSelectedClusters();
   const clustersNotInURL =
@@ -339,6 +216,16 @@ export default function Layout({}: LayoutProps) {
   const panels = useUIPanelsGroupedBySide();
 
   if (!arePluginsLoaded || !isThemeConfigReady) {
+    return <Loader title={t('Loading')} color="inherit" style={{ color: 'GrayText' }} />;
+  }
+
+  // Selector-dependent routes stay unmounted until cluster configuration
+  // arrives. A failed initial fetch never sets it, so report the failure
+  // instead of loading indefinitely; the periodic refetch can still recover.
+  if (allClusters === null || areStatelessClustersLoading) {
+    if (allClusters === null && error) {
+      return <ErrorPage message={<Trans>Failed to connect to the backend</Trans>} error={error} />;
+    }
     return <Loader title={t('Loading')} color="inherit" style={{ color: 'GrayText' }} />;
   }
 
@@ -446,6 +333,8 @@ export default function Layout({}: LayoutProps) {
                 <Div />
                 <Container {...containerProps} sx={{ height: '100%' }}>
                   <NavigationTabs />
+                  {/* The key only derives from the URL, never from cluster
+                      configuration, so config arriving does not remount routes. */}
                   <AllowedNamespacesSelectorGate
                     key={JSON.stringify([pathname, [...clustersToResolve].sort()])}
                   >
