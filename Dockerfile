@@ -1,11 +1,26 @@
 # syntax=docker/dockerfile:1
+
+# Copyright 2020 The Kubernetes Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # Final container image. Override it with --build-arg IMAGE_BASE=<image>. The
 # default is on its own FROM line so that Dependabot can update it.
 ARG IMAGE_BASE=default-image-base
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS default-image-base
 FROM ${IMAGE_BASE} AS image-base
 
-FROM --platform=${BUILDPLATFORM} golang:1.26.12@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f AS backend-build
+FROM --platform=${BUILDPLATFORM} golang:1.26.12@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS backend-build
 WORKDIR /headlamp
 
 ARG TARGETOS
@@ -28,9 +43,9 @@ COPY ./backend /headlamp/backend
 
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    cd ./backend && GOFLAGS="-trimpath ${GOFLAGS}" go build -o ./headlamp-server ./cmd/
+    cd ./backend && GOFLAGS="-trimpath -ldflags=-w ${GOFLAGS}" go build -o ./headlamp-server ./cmd/
 
-FROM --platform=${BUILDPLATFORM} node:22@sha256:a9d1a8d55c021ed343f07bf360b214da01a663c00e1ea1ab925e64b296611a31 AS frontend-build
+FROM --platform=${BUILDPLATFORM} node:22@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63 AS frontend-build
 
 # Keep npm install separated so source changes don't trigger install
 COPY frontend/package*.json /headlamp/frontend/

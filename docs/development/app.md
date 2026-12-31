@@ -119,7 +119,7 @@ npm run app:tsc
 
 ## Translations (i18n)
 
-The app uses [i18next](https://www.i18next.com/) for translations. Translation keys are extracted from `app/electron/main.ts` using i18next-parser.
+The app uses [i18next](https://www.i18next.com/) for translations. Translation keys are extracted using i18next-cli with `app/electron/i18next-extract.config.ts`.
 
 To regenerate translation files after changing translatable strings:
 
@@ -161,6 +161,12 @@ source revision used to assemble the package:
 | ------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `HEADLAMP_BUILD_MANIFEST` | `app/app-build-manifest.json`     | Path to the JSON build manifest. The checked-in default configures both Electron packaging and generated frontend metadata.          |
 | `HEADLAMP_SOURCE_COMMIT`  | Current Git revision or `unknown` | Source revision written to `REACT_APP_HEADLAMP_GIT_VERSION`. Set this when building from packaged source without its Git repository. |
+| `HEADLAMP_WINDOWS_SIGNER` | None                              | Absolute path to a CommonJS module that signs the Windows executables, used instead of the built-in ESRP signing.                    |
+
+The `HEADLAMP_WINDOWS_SIGNER` module must export a `sign(filePath)` function that
+signs the file in place; it can be async. Electron Builder calls it for each `.exe`
+file: those packed into the installer, then the uninstaller and the installer itself.
+Packaging stops if it throws. MSI installers are not signed.
 
 The manifest's `product.productName` and `product.version` fields configure the
 identity displayed by the frontend as well as the packaged desktop app.
@@ -181,6 +187,14 @@ packaging and runtime manifest loading.
 to the packaged resources directory. Declare the same file in `resources` so
 Electron Builder copies it into the package.
 
+`product.releaseRepository` sets the public GitHub repository, in `owner/name`
+form, whose releases are used for update checks and release notes. Omitting it
+uses Headlamp's releases, so a product with its own version numbers must either
+set it or turn update checks off with a top-level `"checkForUpdates": false`. Tag
+each release `v<version>` to match `product.version`; prereleases are never
+offered as updates. Invalid values stop Electron packaging and runtime manifest
+loading.
+
 `product.errorReporting` optionally configures the generic error page's crash
 report action. Set `githubIssueUrl` to the full GitHub issue creation URL;
 existing query parameters such as `labels` or `template` are preserved when
@@ -197,6 +211,7 @@ For example:
     "companyName": "Example Company",
     "version": "1.2.3",
     "trayIcon": "assets/example-tray.png",
+    "releaseRepository": "example/product",
     "errorReporting": {
       "githubIssueUrl": "https://github.com/example/product/issues/new?labels=bug",
       "buttonLabel": "Contact support"
@@ -316,7 +331,7 @@ from the directory containing the selected manifest:
     "common": [{ "from": "./shared", "to": "shared" }],
     "linux": [{ "from": "./tools/linux", "to": "tools" }],
     "mac": [{ "from": "./tools/mac", "to": "tools", "filter": ["**/*"] }],
-    "win": [{ "from": "./tools/windows.exe", "to": "tools/tool.exe" }]
+    "win": [{ "from": "./tools/windows", "to": "tools", "filter": ["tool.exe"] }]
   }
 }
 ```
@@ -325,6 +340,10 @@ Only `common`, `linux`, `mac`, and `win` resource groups are supported. Each
 group must be an array of objects with a `from` string and optional `to` string
 or `filter` string array. Invalid resource configuration stops packaging before
 Electron Builder runs.
+
+List a Windows executable through its directory, as above. Electron Builder does not
+sign files listed individually, so packaging stops if signing is configured and an
+executable is listed that way.
 
 For example, from the repository root:
 

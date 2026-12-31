@@ -374,6 +374,50 @@ describe('environment variable resolution', () => {
     });
   });
 
+  it('shows the variables of a pending pod whose containers have no status yet', () => {
+    const pendingPod = {
+      ...pod,
+      status: { conditions: [], phase: 'Pending', startTime: '' },
+    } as unknown as KubePod;
+    const envContainer: KubeContainer = {
+      ...container,
+      env: [{ name: 'DEMO_MODE', value: 'preview' }],
+    };
+
+    render(
+      <TestContext>
+        <ThemedContext>
+          <ContainerEnvironmentVariables pod={pendingPod} container={envContainer} />
+        </ThemedContext>
+      </TestContext>
+    );
+
+    expect(screen.getByText('DEMO_MODE')).toBeVisible();
+    expect(screen.getByText('preview')).toBeVisible();
+  });
+
+  it('shows no variables for a workload, whose pod template has no pod values', () => {
+    const deployment = {
+      kind: 'Deployment',
+      metadata,
+      spec: { template: { spec: { containers: [container] } } },
+    } as unknown as KubePod;
+    const envContainer: KubeContainer = {
+      ...container,
+      env: [{ name: 'DEMO_MODE', value: 'preview' }],
+    };
+
+    render(
+      <TestContext>
+        <ThemedContext>
+          <ContainerEnvironmentVariables pod={deployment} container={envContainer} />
+        </ThemedContext>
+      </TestContext>
+    );
+
+    expect(screen.queryByText('DEMO_MODE')).not.toBeInTheDocument();
+  });
+
   it('extracts literal, downward API and bulk references, preserving optional flags and prefixes', () => {
     const references = extractEnvVarReferences({
       ...container,
@@ -1031,6 +1075,79 @@ describe('ContainersSection', () => {
 
     expect(screen.getByText('app')).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Init Containers' })).not.toBeInTheDocument();
+  });
+});
+
+describe('ContainerInfo status', () => {
+  const startedAt = '2025-01-01T00:00:00Z';
+  const finishedAt = '2025-01-01T00:00:05Z';
+
+  function renderStatus(status: any) {
+    render(
+      <TestContext>
+        <ThemedContext>
+          <ContainerInfo container={container} resource={null} status={status} />
+        </ThemedContext>
+      </TestContext>
+    );
+  }
+
+  it('does not repeat the reason of a container that completed', () => {
+    renderStatus({
+      name: 'app',
+      restartCount: 0,
+      state: { terminated: { exitCode: 0, reason: 'Completed', startedAt, finishedAt } },
+    });
+
+    expect(screen.getByText('Completed')).toBeInTheDocument();
+    expect(screen.queryByText('Completed (Completed)')).not.toBeInTheDocument();
+  });
+
+  it('does not repeat the reason of a container that failed with reason Error', () => {
+    renderStatus({
+      name: 'app',
+      restartCount: 0,
+      state: { terminated: { exitCode: 1, reason: 'Error', startedAt, finishedAt } },
+    });
+
+    expect(screen.getByText('Error')).toBeInTheDocument();
+    expect(screen.queryByText('Error (Error)')).not.toBeInTheDocument();
+  });
+
+  it('keeps a reason that adds information', () => {
+    renderStatus({
+      name: 'app',
+      restartCount: 1,
+      state: { waiting: { reason: 'CrashLoopBackOff' } },
+      lastState: { terminated: { exitCode: 137, reason: 'OOMKilled', startedAt, finishedAt } },
+    });
+
+    expect(screen.getByText('Waiting (CrashLoopBackOff)')).toBeInTheDocument();
+    expect(screen.getByText('Error (OOMKilled)')).toBeInTheDocument();
+  });
+
+  it('does not repeat the reason in the last state of a restarted container', () => {
+    renderStatus({
+      name: 'app',
+      restartCount: 2,
+      state: { running: { startedAt } },
+      lastState: { terminated: { exitCode: 0, reason: 'Completed', startedAt, finishedAt } },
+    });
+
+    expect(screen.getByText('Running')).toBeInTheDocument();
+    expect(screen.getByText('Completed')).toBeInTheDocument();
+    expect(screen.queryByText('Completed (Completed)')).not.toBeInTheDocument();
+  });
+
+  it('shows Terminated for a container that exited 0 without a reason', () => {
+    renderStatus({
+      name: 'app',
+      restartCount: 0,
+      state: { terminated: { exitCode: 0, startedAt, finishedAt } },
+    });
+
+    expect(screen.getByText('Terminated')).toBeInTheDocument();
+    expect(screen.queryByText('undefined')).not.toBeInTheDocument();
   });
 });
 
