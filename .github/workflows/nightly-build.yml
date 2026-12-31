@@ -49,6 +49,7 @@ jobs:
           platforms: linux/amd64,linux/arm64,linux/s390x,linux/ppc64le
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:nightly
           provenance: true
+          sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -62,4 +63,4 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          cosign sign --yes "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${DIGEST}"
+          cosign sign --yes "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"

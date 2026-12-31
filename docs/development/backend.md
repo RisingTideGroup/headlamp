@@ -71,8 +71,10 @@ targets check this requirement before cleaning `backend/dist` or building Window
 artifacts; standalone Linux and Windows targets do not require the Darwin SDK.
 Generic C/C++ `CFLAGS` and `LDFLAGS` are not reinterpreted as Go options; use the
 Go and cgo variables above.
-The container build accepts `--build-arg GOFLAGS=...` and continues to use Go's
-unstripped defaults unless stripping is explicitly requested.
+The container build uses `-trimpath` and `-ldflags=-w` by default (omitting
+DWARF while keeping the ELF symbol table) and accepts `--build-arg GOFLAGS=...`
+to override them (for example, `--build-arg GOFLAGS='-ldflags='` to retain
+DWARF debugging information).
 
 CI exercises native Make/npm entrypoints on Linux, macOS, and Windows. Desktop
 packaging and a backend-only container build request
@@ -98,6 +100,10 @@ When the variable is non-empty, clients must send the same value in the
 backend-token subprotocol instead. In-cluster mode does not use this desktop
 token boundary and continues to rely on its configured authentication and
 authorization mechanisms.
+
+Only the desktop app and development builds give the browser UI this token. In
+the UI that a standalone server serves, requests to protected routes return
+`403`, so the UI cannot load clusters while the token is set.
 
 ## Multiplexed WebSocket ownership
 

@@ -1535,7 +1535,8 @@ func TestDrainNodePodDeletionFailure(t *testing.T) {
 
 	assert.True(t, strings.HasPrefix(status, "error:"),
 		"expected error status, got: %s", status)
-	assert.Contains(t, status, "failed to evict")
+	assert.Contains(t, status,
+		"failed to evict 1 pod(s): kube-system/pod-fail: eviction webhook denied the request")
 }
 
 func TestDrainNodeAllPodsDeletedSuccessfully(t *testing.T) {
@@ -1982,7 +1983,20 @@ func TestDrainNodeFailsWhenPDBBlocksUntilTimeout(t *testing.T) {
 	})
 
 	c.drainNode(context.Background(), fakeClient, "test-node", "test-cluster")
-	assert.Equal(t, "error: failed to evict 1 pod(s)", waitForDrainStatus(t, testCache, cacheKey))
+	assert.Equal(t,
+		"error: failed to evict 1 pod(s): default/pdb-pod: would violate the pod's disruption budget",
+		waitForDrainStatus(t, testCache, cacheKey))
+}
+
+func TestEvictErrorStatusNamesTheFirstPods(t *testing.T) {
+	podErrors := []string{"a/1: x", "a/2: x", "a/3: x", "a/4: x", "a/5: x", "a/6: x", "a/7: x"}
+
+	assert.Equal(t,
+		"error: failed to evict 5 pod(s): a/1: x; a/2: x; a/3: x; a/4: x; a/5: x",
+		evictErrorStatus(podErrors[:5]))
+	assert.Equal(t,
+		"error: failed to evict 7 pod(s): a/1: x; a/2: x; a/3: x; a/4: x; a/5: x; and 2 more",
+		evictErrorStatus(podErrors))
 }
 
 //nolint:funlen // Test verifies cluster cookie resolution with custom-named contexts
@@ -2122,7 +2136,9 @@ func TestDrainNodeFailsWhenEvictedPodNeverTerminates(t *testing.T) {
 	})
 
 	c.drainNode(context.Background(), fakeClient, "test-node", "test-cluster")
-	assert.Equal(t, "error: failed to evict 1 pod(s)", waitForDrainStatus(t, testCache, cacheKey))
+	assert.Equal(t,
+		"error: failed to evict 1 pod(s): default/pdb-pod: still terminating after 100ms",
+		waitForDrainStatus(t, testCache, cacheKey))
 }
 
 // A pod that was recreated under the same name, with a different UID, is not the pod being drained:
@@ -2304,7 +2320,11 @@ func TestDrainNodeStopsEvictingAtTheDeadline(t *testing.T) {
 	})
 
 	c.drainNode(context.Background(), fakeClient, "test-node", "test-cluster")
-	assert.Equal(t, "error: failed to evict 3 pod(s)", waitForDrainStatus(t, testCache, cacheKey))
+	assert.Equal(t,
+		"error: failed to evict 3 pod(s): default/pdb-pod: would violate the pod's disruption budget; "+
+			"default/second: timed out before the eviction was attempted; "+
+			"default/third: timed out before the eviction was attempted",
+		waitForDrainStatus(t, testCache, cacheKey))
 	assert.Equal(t, int32(1), attempts.Load(), "no eviction may be started after the deadline")
 }
 
@@ -2341,7 +2361,7 @@ func TestDrainNodeReportsInProgressWhileBlocked(t *testing.T) {
 	}, 150*time.Millisecond, 10*time.Millisecond, "the status must stay in progress while evictions are blocked")
 
 	// let the drain finish, so that it is not still running when the timings are restored
-	assert.Equal(t, "error: failed to evict 1 pod(s)", waitForDrainStatus(t, testCache, cacheKey))
+	assert.Contains(t, waitForDrainStatus(t, testCache, cacheKey), "failed to evict 1 pod(s)")
 }
 
 // A request to the API server can take longer than the cache TTL, so the status is renewed on its own
@@ -2486,6 +2506,129 @@ func TestWaitForPodsGoneReportsReadErrors(t *testing.T) {
 	assert.Contains(t, stuck[0], "default/pdb-pod")
 	assert.Contains(t, stuck[0], "could not confirm termination")
 	assert.Contains(t, stuck[0], "no get permission")
+}
+
+// A drain that cannot go on says why, and leaves the node cordoned so that no new pods end up on it.
+func TestDrainNodeReportsRefusedRequests(t *testing.T) {
+	for _, tt := range []struct {
+		name, verb, subresource string
+		err                     error
+		want                    string
+		wantEvictions           int
+	}{
+		{
+			name: "pods cannot be listed", verb: "list",
+			err:  apierrors.NewForbidden(corev1.Resource("pods"), "", errors.New("no list permission")),
+			want: "no list permission",
+		},
+		{
+			// The pod still has the same UID, so the conflict does not mean that it was replaced.
+			name: "eviction conflicts", verb: "create", subresource: "eviction",
+			err:  apierrors.NewConflict(corev1.Resource("pods"), "pdb-pod", errors.New("changed by another request")),
+			want: "failed to evict 1 pod(s): default/pdb-pod", wantEvictions: 1,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeClient, c, testCache, cacheKey := drainTestSetup(t)
+			fakeClient.PrependReactor(tt.verb, "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+				return action.GetSubresource() == tt.subresource, nil, tt.err
+			})
+
+			c.drainNode(context.Background(), fakeClient, "test-node", "test-cluster")
+
+			status := waitForDrainStatus(t, testCache, cacheKey)
+			assert.True(t, strings.HasPrefix(status, "error: "), status)
+			assert.Contains(t, status, tt.want)
+
+			node, err := fakeClient.CoreV1().Nodes().Get(context.Background(), "test-node", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.True(t, node.Spec.Unschedulable)
+
+			evictions := 0
+
+			for _, action := range fakeClient.Actions() {
+				if action.GetSubresource() == "eviction" {
+					evictions++
+				}
+			}
+
+			assert.Equal(t, tt.wantEvictions, evictions)
+		})
+	}
+}
+
+// A drain that is interrupted by the shutdown of the server has no result: reporting success would
+// let the node be shut down with pods still on it.
+func TestDrainNodeInterruptedByShutdownHasNoResult(t *testing.T) {
+	for _, tt := range []struct{ name, verb, subresource string }{
+		{"while evicting", "create", "eviction"},
+		{"while pods terminate", "get", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeClient, c, testCache, cacheKey := drainTestSetup(t)
+
+			// Evictions are accepted, but the pod stays around.
+			fakeClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+				return action.GetSubresource() == "eviction", nil, nil
+			})
+
+			ctx, shutdown := context.WithCancel(context.Background())
+			t.Cleanup(shutdown)
+			fakeClient.PrependReactor(tt.verb, "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+				if action.GetSubresource() == tt.subresource {
+					shutdown()
+				}
+
+				return false, nil, nil
+			})
+
+			c.drainNode(ctx, fakeClient, "test-node", "test-cluster")
+			waitForDrainToEnd(t, c, cacheKey)
+			require.Error(t, ctx.Err())
+
+			status, err := testCache.Get(context.Background(), cacheKey)
+			require.NoError(t, err)
+			assert.Equal(t, drainStatusInProgress, status)
+		})
+	}
+}
+
+// A cluster whose certificate authority cannot be read fails with an error, and a drain that
+// could not be started is not reported as running.
+func TestClusterWithInvalidCertificateAuthority(t *testing.T) {
+	t.Setenv("HEADLAMP_BACKEND_TOKEN", "")
+
+	c := newCmdTestConfig(t)
+	require.NoError(t, c.KubeConfigStore.AddContext(&kubeconfig.Context{
+		Name: "broken", Source: kubeconfig.KubeConfig, KubeContext: &api.Context{},
+		Cluster: &api.Cluster{
+			Server: "https://cluster.example.com", CertificateAuthorityData: []byte("not a certificate"),
+		},
+	}))
+
+	router := mux.NewRouter()
+	handleClusterAPI(c, router)
+
+	for _, tt := range []struct {
+		method, path, body string
+		status             int
+		want               string
+	}{
+		{http.MethodGet, "/clusters/broken/version", "", http.StatusInternalServerError, "root certificates"},
+		{
+			http.MethodPost, "/clusters/broken/drain-node", `{"cluster":"broken","nodeName":"node"}`,
+			http.StatusInternalServerError, "root certificates",
+		},
+		{http.MethodGet, "/clusters/broken/drain-node-status?nodeName=node", "", http.StatusNotFound, "not found"},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), tt.method, tt.path, strings.NewReader(tt.body))
+		req.Header.Set("Content-Type", "application/json")
+
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		assert.Equal(t, tt.status, rr.Code, tt.path)
+		assert.Contains(t, rr.Body.String(), tt.want, tt.path)
+	}
 }
 
 func TestDrainNodeCancelledContextDoesNotWriteCache(t *testing.T) {
@@ -7005,6 +7148,65 @@ func TestOIDCLogoutState(t *testing.T) {
 	assert.False(t, validateOIDCLogoutState(state, "team/cluster", "id-token", now.Add(2*time.Minute)))
 }
 
+// TestOIDCLogoutTransitionRejectsInvalidRequests checks that a link from another
+// site can neither end the session nor send the ID token to the provider.
+func TestOIDCLogoutTransitionRejectsInvalidRequests(t *testing.T) {
+	setupTestEnv(t)
+	t.Setenv("HEADLAMP_BACKEND_TOKEN", "")
+
+	const cluster, idToken = "main", "test-id-token"
+
+	store := kubeconfig.NewContextStore()
+	require.NoError(t, store.AddContext(newOIDCLogoutTestContext(t, cluster, "https://unused.invalid", false)))
+
+	handler := createHeadlampHandler(newTestHandlerCtx(t), &HeadlampConfig{
+		HeadlampConfig: &headlampconfig.HeadlampConfig{
+			HeadlampCFG: &headlampconfig.HeadlampCFG{KubeConfigStore: store},
+			Cache:       cache.New[interface{}](),
+		},
+	})
+
+	const invalidTransition, invalidCluster = "Invalid OIDC logout transition", "Invalid cluster name"
+
+	transition := auth.GetOIDCLogoutCookiePath("", cluster) + "/redirect?state="
+	valid := createOIDCLogoutState(cluster, idToken, time.Now())
+	payload, signature, _ := strings.Cut(valid, ".")
+
+	for _, tc := range []struct{ name, method, target, idToken, want string }{
+		{"no state", http.MethodGet, transition, idToken, invalidTransition},
+		{
+			"state of another cluster", http.MethodGet,
+			transition + createOIDCLogoutState("other", idToken, time.Now()), idToken, invalidTransition,
+		},
+		{"state of another session", http.MethodGet, transition + valid, "other-id-token", invalidTransition},
+		{"malformed payload", http.MethodGet, transition + "!." + signature, idToken, invalidTransition},
+		{"malformed signature", http.MethodGet, transition + payload + ".!", idToken, invalidTransition},
+		{
+			"state signed without an ID token", http.MethodGet,
+			transition + createOIDCLogoutState(cluster, "", time.Now()), "", invalidTransition,
+		},
+		{
+			"invalid cluster", http.MethodGet,
+			"/encoded-clusters/!/oidc-logout/redirect?state=" + valid, idToken, invalidCluster,
+		},
+		{"logout of an invalid cluster", http.MethodPost, "/encoded-clusters/!/oidc-logout", idToken, invalidCluster},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.target, nil)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Cookie", "headlamp-id-token-main.0="+tc.idToken)
+
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+
+			assert.Equal(t, http.StatusBadRequest, rr.Code)
+			assert.Contains(t, rr.Body.String(), tc.want)
+			assert.Empty(t, rr.Header().Get("Location"))
+			assert.Empty(t, rr.Result().Cookies(), "a rejected request must leave the session cookies alone")
+		})
+	}
+}
+
 // capturedLog is a single entry recorded by captureLogs.
 type capturedLog struct {
 	level uint
@@ -7588,6 +7790,8 @@ func TestCreateHeadlampHandlerSetsSecurityHeaders(t *testing.T) {
 			handler.ServeHTTP(rr, req)
 
 			assert.Equal(t, "nosniff", rr.Header().Get("X-Content-Type-Options"))
+			assert.Equal(t, tc.devMode, strings.Contains(rr.Header().Get("Access-Control-Expose-Headers"),
+				"X-Headlamp-Proxy-Error"))
 
 			if tc.devMode {
 				assert.Contains(t, rr.Header().Get("Access-Control-Expose-Headers"),

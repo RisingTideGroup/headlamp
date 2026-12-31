@@ -30,13 +30,13 @@ import Typography from '@mui/material/Typography';
 import { useTheme } from '@mui/system';
 import { Location } from 'history';
 import { Base64 } from 'js-base64';
+import yaml from 'js-yaml';
 import { JSONPath } from 'jsonpath-plus';
 import _, { ceil, has } from 'lodash';
 import { useSnackbar } from 'notistack';
 import React, { PropsWithChildren, ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { generatePath, NavLinkProps, useLocation } from 'react-router-dom';
-import YAML from 'yaml';
 import { labelSelectorToQuery, ResourceClasses, useCluster } from '../../../lib/k8s';
 import { ApiError } from '../../../lib/k8s/api/v2/ApiError';
 import { KubeCondition, KubeContainer, KubeContainerStatus } from '../../../lib/k8s/cluster';
@@ -1221,10 +1221,11 @@ export function ContainerEnvironmentVariables(props: EnvironmentVariablesProps) 
     [enqueueSnackbar, t]
   );
 
-  // Early return if no env vars
+  // Early return if no env vars. A Pod's variables show even before its containers have
+  // a status, but not a workload's: values like fieldRef ones are read from a Pod.
   if (
     (!container?.env && !container?.envFrom) ||
-    !pod?.status?.containerStatuses ||
+    pod?.kind !== 'Pod' ||
     !pod?.metadata?.namespace
   ) {
     return null;
@@ -1571,7 +1572,7 @@ export function ContainerInfo(props: ContainerInfoProps) {
         stateDetails = state.terminated;
         if (state.terminated.exitCode === 0) {
           statusType = '';
-          label = state.terminated.reason;
+          label = state.terminated.reason || t('translation|Terminated');
         } else {
           statusType = 'error';
           label = t('translation|Error');
@@ -1594,7 +1595,10 @@ export function ContainerInfo(props: ContainerInfoProps) {
             status={statusType}
             aria-describedby={!!stateDetails?.message ? tooltipID : undefined}
           >
-            {label + (stateDetails?.reason ? ` (${stateDetails.reason})` : '')}
+            {/* The reason is often the label itself ("Completed", "Error"), so don't repeat it. */}
+            {stateDetails?.reason && stateDetails.reason !== label
+              ? `${label} (${stateDetails.reason})`
+              : label}
           </StatusLabel>
           {!!stateDetails && stateDetails.message && (
             <LightTooltip role="tooltip" title={stateDetails.message} interactive id={tooltipID}>
@@ -2328,7 +2332,7 @@ export function VolumeSection(props: VolumeSectionProps) {
               name: volKey,
               value: (
                 <Typography component="pre" variant="body2">
-                  {YAML.stringify(volValue)}
+                  {yaml.dump(volValue)}
                 </Typography>
               ),
             };

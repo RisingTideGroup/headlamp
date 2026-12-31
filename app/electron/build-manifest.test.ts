@@ -207,6 +207,29 @@ describe('build resource validation', () => {
       'Invalid build manifest resources.mac[0]'
     );
   });
+
+  describe('when Windows signing is configured', () => {
+    afterEach(() => vi.unstubAllEnvs());
+
+    it.each([
+      ['HEADLAMP_WINDOWS_SIGNER', 'win', { from: './tools/windows.exe', to: 'tools/tool.exe' }],
+      ['HEADLAMP_WINDOWS_SIGNER', 'win', { from: './tools/windows-amd64', to: 'tools/tool.exe' }],
+      ['ESRP_PATH', 'common', { from: './tools/WINDOWS.EXE' }],
+    ])('with %s, rejects a %s executable that would skip it: %j', (signer, group, resource) => {
+      vi.stubEnv(signer, '/signing/tool');
+
+      expect(() => applyBuildResources({}, { resources: { [group]: [resource] } })).toThrow(
+        `Build manifest resources.${group}[0] would ship an unsigned executable`
+      );
+    });
+
+    it('accepts an executable listed through its directory', () => {
+      vi.stubEnv('HEADLAMP_WINDOWS_SIGNER', '/signing/tool');
+      const win = [{ from: './tools', to: 'tools', filter: ['tool.exe'] }];
+
+      expect(() => applyBuildResources({}, { resources: { win } })).not.toThrow();
+    });
+  });
 });
 
 describe('build target validation', () => {
@@ -588,6 +611,21 @@ describe('platform metadata', () => {
 });
 
 describe('product metadata', () => {
+  const invalidReleaseRepositories = [
+    '',
+    'example',
+    'example/',
+    '/desktop',
+    'example/desktop/releases',
+    'https://github.com/example/desktop',
+    'example/..',
+    '../desktop',
+    '-example/desktop',
+    'example/desktop?per_page=1',
+    'example/desktop.git',
+    'example/desktop\n',
+  ];
+
   it.each([null, [], 'manifest'])('rejects an invalid manifest value: %j', manifest => {
     expect(() => applyProductMetadata({}, manifest)).toThrow('Build manifest must be an object');
   });
@@ -702,6 +740,23 @@ describe('product metadata', () => {
     );
   });
 
+  it('keeps the release repository out of Electron Builder identity', () => {
+    const defaults = { productName: 'Example Desktop', appId: 'io.example.desktop' };
+    expect(
+      applyProductMetadata(defaults, { product: { releaseRepository: 'Example-Org/desktop.app' } })
+    ).toEqual({ ...defaults, extraMetadata: {} });
+  });
+
+  // Falling back to Headlamp's releases here would send users to another product.
+  it.each(invalidReleaseRepositories)(
+    'rejects an invalid release repository during packaging: %j',
+    releaseRepository => {
+      expect(() => applyProductMetadata({}, { product: { releaseRepository } })).toThrow(
+        'Build manifest product.releaseRepository must be a GitHub owner/name pair'
+      );
+    }
+  );
+
   it('validates backend names when Electron Builder loads its configuration', () => {
     const manifestFile = temporaryFile(JSON.stringify({ product: { backendAppName: '' } }));
     // A separate process avoids Electron Builder's configuration module cache.
@@ -742,6 +797,7 @@ describe('product metadata', () => {
     'companyName',
     'productName',
     'backendAppName',
+    'releaseRepository',
     'version',
     'appId',
     'artifactName',
@@ -750,6 +806,18 @@ describe('product metadata', () => {
     expect(() => applyProductMetadata({}, { product: { [field]: 1 } })).toThrow(
       `Build manifest product.${field} must be a string`
     );
+  });
+
+  it('declares release repository constraints in the build manifest schema', () => {
+    const schema = JSON.parse(
+      fs.readFileSync(path.join(appPath, 'app-build-manifest.schema.json'), 'utf8')
+    );
+    const validate = addFormats(new Ajv()).compile(schema);
+
+    expect(validate({ product: { releaseRepository: 'Example-Org/desktop.app' } })).toBe(true);
+    for (const releaseRepository of [1, null, ...invalidReleaseRepositories]) {
+      expect(validate({ product: { releaseRepository } })).toBe(false);
+    }
   });
 
   it('declares product company metadata in the build manifest schema', () => {

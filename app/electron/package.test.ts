@@ -30,6 +30,9 @@ const packageJson = JSON.parse(
     linux: {
       executableName?: string;
     };
+    win: {
+      extraResources: { from: string; filter?: string[] }[];
+    };
   };
   /** Dependency lifecycle scripts explicitly approved by npm. */
   allowScripts?: Record<string, boolean>;
@@ -145,7 +148,7 @@ describe('desktop package configuration', () => {
       expect(makefile).toMatch(new RegExp(`^${target}: app-prepare$`, 'm'));
     }
 
-    expect(appWorkflow).toContain('run: make app-win-${{ matrix.arch }}');
+    expect(appWorkflow).toContain('run: make "app-win-$env:ARCH"');
     expect(appWorkflow).not.toContain('make app-build');
   });
 
@@ -183,6 +186,15 @@ describe('desktop package configuration', () => {
     }
   );
 
+  it('lists no Windows executable individually, so that Electron Builder signs them', () => {
+    // It signs executables copied from a directory, but not files listed individually.
+    const individualFiles = packageJson.build.win.extraResources.filter(({ from }) =>
+      from.endsWith('.exe')
+    );
+
+    expect(individualFiles).toEqual([]);
+  });
+
   it('derives the Linux executable name from package metadata', () => {
     expect(packageJson.build.linux.executableName).toBeUndefined();
   });
@@ -198,6 +210,34 @@ describe('desktop package configuration', () => {
       .map(([name]) => name);
 
     expect(privatePackages).toEqual([]);
+  });
+
+  it('runs desktop E2E tests through playwright.electron.config.ts without PLAYWRIGHT_TEST_MODE branching', () => {
+    const e2eDirectory = new URL('../e2e-tests/', import.meta.url);
+    const e2ePackage = JSON.parse(
+      fs.readFileSync(new URL('package.json', e2eDirectory), 'utf8')
+    ) as { scripts: Record<string, string> };
+    const electronConfig = fs.readFileSync(
+      new URL('playwright.electron.config.ts', e2eDirectory),
+      'utf8'
+    );
+    const testsDirectory = new URL('tests/', e2eDirectory);
+    const specFiles = fs
+      .readdirSync(testsDirectory)
+      .filter(file => file.endsWith('.spec.ts'))
+      .sort();
+
+    expect(fs.existsSync(new URL('playwright.config.ts', e2eDirectory))).toBe(false);
+    expect(e2ePackage.scripts['test-app']).toBe(
+      'playwright test --config=playwright.electron.config.ts'
+    );
+    expect(e2ePackage.scripts).not.toHaveProperty('test-web');
+    expect(electronConfig).not.toContain('PLAYWRIGHT_TEST_MODE');
+
+    const specsWithModeGuard = specFiles.filter(file =>
+      fs.readFileSync(new URL(file, testsDirectory), 'utf8').includes('PLAYWRIGHT_TEST_MODE')
+    );
+    expect(specsWithModeGuard).toEqual([]);
   });
 });
 
